@@ -184,5 +184,8 @@ def test_main_recovery_packages_the_stable_tag_without_overwriting_release_asset
     assert "refs/heads/main" in job["if"]
     checkout = _step(workflow, "build-macos", "Check out stable source for manual recovery")
     assert "git checkout --detach" in checkout["run"]
+    assert 'LARKSYNC_RECOVERY_TAG=$tag' in checkout["run"]
+    verify = _step_run(workflow, "build-macos", "Verify version matches tag")
+    assert 'TAG="${LARKSYNC_RECOVERY_TAG:-$GITHUB_REF_NAME}"' in verify
     upload = _step(workflow, "build-macos", "Upload release assets")
     assert "startsWith(github.ref, 'refs/tags/')" in upload["if"]
