@@ -81,7 +81,7 @@ def test_release_workflow_uses_native_dual_arch_macos_matrix() -> None:
 
     expected = [
         {"os": "macos-15-intel", "arch": "x86_64"},
-        {"os": "macos-14", "arch": "arm64"},
+        {"os": "macos-15", "arch": "arm64"},
     ]
     quality_matrix = workflow["jobs"]["quality-macos-packaging"]["strategy"]["matrix"]["include"]
     quality_fail_fast = workflow["jobs"]["quality-macos-packaging"]["strategy"]["fail-fast"]
@@ -152,7 +152,7 @@ def test_release_workflow_supports_branch_credentials_preflight() -> None:
     steps = {step["name"]: step for step in job["steps"]}
 
     assert "validate_macos_credentials:" in raw
-    assert job["runs-on"] == "macos-14"
+    assert job["runs-on"] == "macos-15"
     assert "workflow_dispatch" in job["if"]
     assert "validate_macos_credentials" in job["if"]
     assert "validate_macos_credentials" in workflow["jobs"]["quality"]["if"]
@@ -177,3 +177,12 @@ def test_release_workflow_supports_branch_credentials_preflight() -> None:
     assert '--apple-id "$APPLE_ID"' in notary_check
     assert '--team-id "$APPLE_TEAM_ID"' in notary_check
     assert '--password "$APPLE_APP_SPECIFIC_PASSWORD"' in notary_check
+
+def test_main_recovery_packages_the_stable_tag_without_overwriting_release_assets() -> None:
+    workflow = _load_release_workflow()
+    job = workflow["jobs"]["build-macos"]
+    assert "refs/heads/main" in job["if"]
+    checkout = _step(workflow, "build-macos", "Check out stable source for manual recovery")
+    assert "git checkout --detach" in checkout["run"]
+    upload = _step(workflow, "build-macos", "Upload release assets")
+    assert "startsWith(github.ref, 'refs/tags/')" in upload["if"]

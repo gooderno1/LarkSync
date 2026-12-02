@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       build_macos:
-        description: "手动触发时是否构建并发布 macOS 安装包"
+        description: "构建 macOS 安装包。标签运行发布到 Release，main 运行从当前正式标签生成补包产物"
         required: false
         default: false
         type: boolean
@@ -138,14 +138,14 @@ jobs:
 
   quality-macos-packaging:
     needs: [quality, quality-webkit]
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.build_macos }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-15-intel
             arch: x86_64
-          - os: macos-14
+          - os: macos-15
             arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
@@ -196,7 +196,7 @@ jobs:
 
   validate-macos-release-credentials:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.validate_macos_credentials == true }}
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Check required secrets
         env:
@@ -358,18 +358,31 @@ jobs:
 
   build-macos:
     needs: [quality, quality-webkit]
-    if: ${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-dev') && (github.event_name != 'workflow_dispatch' || inputs.build_macos == true || inputs.build_macos == 'true') }}
+    if: >-
+      (startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-dev') &&
+       (github.event_name != 'workflow_dispatch' || inputs.build_macos)) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.build_macos)
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-15-intel
             arch: x86_64
-          - os: macos-14
+          - os: macos-15
             arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+
+      - name: Check out stable source for manual recovery
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -eu
+          tag=$(sed -nE 's/^version = "(v[0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' apps/backend/pyproject.toml)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+          git checkout --detach "refs/tags/$tag"
 
       - name: Setup Python
         uses: actions/setup-python@v6
@@ -523,6 +536,7 @@ jobs:
           PY
 
       - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
           python scripts/release_notes.py --version "${GITHUB_REF_NAME}" --asset "dist/LarkSync-*.dmg" --output release-notes.md
@@ -542,6 +556,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
           files: |
