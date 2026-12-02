@@ -187,5 +187,9 @@ def test_main_recovery_packages_the_stable_tag_without_overwriting_release_asset
     assert 'LARKSYNC_RECOVERY_TAG=$tag' in checkout["run"]
     verify = _step_run(workflow, "build-macos", "Verify version matches tag")
     assert 'TAG="${LARKSYNC_RECOVERY_TAG:-$GITHUB_REF_NAME}"' in verify
+    assert 'echo "LARKSYNC_VERSION=$VERSION" >> "$GITHUB_ENV"' in verify
+    build = _step(workflow, "build-macos", "Build DMG")
+    assert "LARKSYNC_VERSION" not in build["env"]
+    assert "CFBundleShortVersionString" in build["run"]
     upload = _step(workflow, "build-macos", "Upload release assets")
     assert "startsWith(github.ref, 'refs/tags/')" in upload["if"]

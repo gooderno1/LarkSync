@@ -489,16 +489,21 @@ jobs:
             exit 1
           fi
 
+          echo "LARKSYNC_VERSION=$VERSION" >> "$GITHUB_ENV"
+
       - name: Build DMG
         env:
-          LARKSYNC_VERSION: ${{ github.ref_name }}
           LARKSYNC_MACOS_TARGET_ARCH: ${{ matrix.arch }}
           LARKSYNC_MACOS_DMG_SUFFIX: ${{ matrix.arch }}
           LARKSYNC_REQUIRE_MACOS_NOTARIZATION: ${{ steps.signing.outputs.enabled == 'true' && '1' || '0' }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-        run: python scripts/build_installer.py --dmg
+        run: |
+          python scripts/build_installer.py --dmg
+          test -f "dist/LarkSync-${LARKSYNC_VERSION}-${LARKSYNC_MACOS_TARGET_ARCH}.dmg"
+          plist="dist/LarkSync.app/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "${LARKSYNC_VERSION#v}"
 
       - name: Run macOS install-launch smoke
         env:
