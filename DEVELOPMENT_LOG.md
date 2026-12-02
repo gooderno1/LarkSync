@@ -5,6 +5,8 @@
 - Windows 安装包从 GitHub 正式发布页下载并解包。运行接口报告 v1.1.2，文件大小 60,824,527 字节，SHA256 为 `24bff35ccdf5a0beef9e4a0aab273c317bd3a238ec4ff2a6b7059af1ec130e63`。
 - 同机、同目录监听场景使用独立配置，旧正式包关窗后占 344.1 MiB，新正式包为 175.6 MiB。后两次关窗为 176.4 MiB。三次均只剩托盘和后端，文件创建事件送达，重开后原生首屏验证通过。
 - Apple Silicon 补包原因是正式标签使用的 GitHub macOS 14 构建机已退役。发布工作流改用原生 macOS 15 ARM。main 手动补包时检出当前版本指向的正式标签，安装启动验证通过后保存流水线产物，供补齐缺失平台时核验。
+- [正式发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.1.2) 已核实为最新稳定版；Windows EXE、Intel 和 Apple Silicon DMG、通用技能 ZIP 以及四份校验文件均已从发布页下载。大小、实际 SHA256、随附校验文件和 GitHub 摘要一致。
+- [原始标签构建](https://github.com/gooderno1/LarkSync/actions/runs/46818524321) 交付 Windows、Intel 和技能包。[Apple Silicon 补包](https://github.com/gooderno1/LarkSync/actions/runs/46822390355) 检出同一源码 `fd35e52616284104828a34c0096150ba1472d258`，校验 DMG 名称及应用包内版本，并通过原生安装启动检查。之前版本名为 main 的中间产物未上传。
 
 ## v1.1.2-dev.1（2026-12-02）
 
