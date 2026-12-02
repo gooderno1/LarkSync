@@ -154,18 +154,18 @@ def test_run_desktop_window_creates_expected_window(monkeypatch) -> None:
     assert events[0][2]["easy_drag"] is False
     assert events[0][2]["background_color"] == "#F5FAFF"
     assert desktop_window._apply_windows_titlebar_palette in shown_callbacks
-    assert len(closing_callbacks) == 1
+    assert closing_callbacks == []
     assert events[1] == ("start", (), {"debug": False, "gui": "edgechromium"})
 
 
-def test_close_button_hides_window_instead_of_ending_host(monkeypatch) -> None:
+def test_linux_close_button_hides_window(monkeypatch) -> None:
     hidden: list[bool] = []
 
     class FakeWindow:
         def hide(self) -> None:
             hidden.append(True)
 
-    monkeypatch.setattr(desktop_window.sys, "platform", "win32")
+    monkeypatch.setattr(desktop_window.sys, "platform", "linux")
 
     callback = desktop_window._make_hide_on_close_handler(
         FakeWindow(),
@@ -524,7 +524,7 @@ def test_run_desktop_window_records_smoke_failure_if_native_loop_returns_early(
     assert payload["stage"] == "webview_exited"
 
 
-def test_control_server_restores_and_navigates_existing_window(tmp_path: Path) -> None:
+def test_control_server_restores_and_navigates_existing_window(tmp_path: Path, monkeypatch) -> None:
     actions: list[tuple[str, str | None]] = []
 
     class FakeWindow:
@@ -538,10 +538,11 @@ def test_control_server_restores_and_navigates_existing_window(tmp_path: Path) -
             actions.append(("show", None))
 
     control_file = tmp_path / "desktop-control.json"
+    window = FakeWindow()
+    monkeypatch.setattr(desktop_window, "bring_desktop_window_to_front",
+                        lambda _window: actions.append(("bring_to_front", None)))
     server = desktop_window.DesktopWindowControlServer(
-        FakeWindow(),
-        control_file,
-        foreground_activator=lambda _window: actions.append(("bring_to_front", None)) or True,
+        control_file, lambda url: desktop_window._restore_window(window, url),
     )
     try:
         server.start()
@@ -796,3 +797,18 @@ def test_desktop_window_control_file_is_shared_per_runtime(monkeypatch, tmp_path
         tmp_path / "runtime" / "desktop-window-control.json"
     )
     assert desktop_window._new_control_file() == desktop_window.desktop_window_control_file()
+
+
+def test_duplicate_windows_launch_reaches_tray_after_window_exit(monkeypatch, tmp_path):
+    monkeypatch.setattr(desktop_window, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(tray_app.sys, "platform", "win32")
+    tray = object.__new__(tray_app.LarkSyncTray)
+    opened = []
+    tray._on_open_desktop_window = lambda: opened.append(True)
+    server = tray._start_activation_server()
+    try:
+        assert not desktop_window.desktop_window_control_file().exists()
+        assert tray_app._activate_running_desktop_window("http://localhost/", timeout=0)
+        assert opened == [True]
+    finally:
+        server.stop()

@@ -61,6 +61,7 @@ from apps.tray.desktop_window import (
     DEFAULT_WINDOW_HEIGHT,
     DEFAULT_WINDOW_WIDTH,
     DesktopWindowLaunchResult,
+    DesktopWindowControlServer,
     desktop_window_control_file,
     grant_desktop_window_foreground_permission,
     open_browser_dashboard,
@@ -504,6 +505,9 @@ def _kill_process_tree(pid: int) -> None:
 class LarkSyncTray:
     """LarkSync 系统托盘应用。"""
 
+    _window_lock = threading.Lock()
+    _activation_server: DesktopWindowControlServer | None = None
+
     def __init__(self, dev_mode: bool = False) -> None:
         self._dev_mode = dev_mode
         self._backend = BackendManager(dev_mode=dev_mode)
@@ -580,6 +584,9 @@ class LarkSyncTray:
         else:
             print("警告：后端启动失败，请检查日志。")
 
+        if sys.platform == "win32":
+            self._activation_server = self._start_activation_server()
+
         # 启动状态轮询线程
         self._poller_thread = threading.Thread(
             target=self._poll_status_loop,
@@ -636,6 +643,7 @@ class LarkSyncTray:
     def _cleanup_all(self) -> None:
         """清理所有子进程（Vite + 后端）。确保在任何退出场景下都被调用。"""
         self._running = False
+        self._stop_activation_server()
         self._stop_desktop_window()
         self._stop_vite()
         self._backend.stop()
@@ -782,7 +790,24 @@ class LarkSyncTray:
             return VITE_DEV_URL
         return get_dashboard_url().rstrip("/")
 
+    def _start_activation_server(self) -> DesktopWindowControlServer:
+        # A second Windows shortcut launch must work even with no WebView.
+        server = DesktopWindowControlServer(
+            _activation_control_file(), lambda _url: self._on_open_desktop_window()
+        )
+        server.start()
+        return server
+
+    def _stop_activation_server(self) -> None:
+        if self._activation_server is not None:
+            self._activation_server.stop()
+            self._activation_server = None
+
     def _open_desktop_window(self, url: str):
+        with self._window_lock:
+            return self._open_or_restore_window(url)
+
+    def _open_or_restore_window(self, url: str):
         existing = getattr(self, "_desktop_window_process", None)
         if existing is not None:
             try:
@@ -945,6 +970,7 @@ class LarkSyncTray:
 
     def _quiesce_for_install(self) -> None:
         _append_install_launch_log("更新安装前停止桌面窗口、开发服务与后端")
+        self._stop_activation_server()
         self._stop_desktop_window()
         self._stop_vite()
         if not self._backend.stop_for_update():
@@ -958,6 +984,8 @@ class LarkSyncTray:
                 self._start_vite()
             if not self._backend.start(wait=True):
                 _append_install_launch_log("安装器接管失败后，后端恢复启动未成功")
+            if sys.platform == "win32" and self._running and self._activation_server is None:
+                self._activation_server = self._start_activation_server()
         except Exception as exc:
             _append_install_launch_log(
                 f"安装器接管失败后恢复异常: {type(exc).__name__}: {exc}"
@@ -1195,6 +1223,11 @@ def _configure_macos_tray_activation_policy(*, appkit: Any | None = None) -> boo
         return False
 
 
+def _activation_control_file() -> Path:
+    path = desktop_window_control_file()
+    return path.with_name("tray-activation.json") if sys.platform == "win32" else path
+
+
 def _activate_running_desktop_window(
     url: str,
     *,
@@ -1203,7 +1236,7 @@ def _activate_running_desktop_window(
 ) -> bool:
     """Ask the primary instance to reveal its window without spawning another App."""
     deadline = time.monotonic() + max(timeout, 0.0)
-    control_file = desktop_window_control_file()
+    control_file = _activation_control_file()
     while True:
         if send_desktop_window_command(control_file, url=url):
             return True

@@ -1,9 +1,4 @@
-/* ------------------------------------------------------------------ */
-/*  WebSocket 实时日志流 Hook                                           */
-/*  后端 ws://host/ws/events 路由通过同源或 Vite proxy 暴露                 */
-/* ------------------------------------------------------------------ */
-
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { SyncLogEntry } from "../types";
 
 const MAX_ENTRIES = 500;
@@ -13,60 +8,55 @@ export function useWebSocketLog(accountId: string, enabled = true) {
   const [status, setStatus] = useState<"connecting" | "connected" | "disconnected">(
     "disconnected"
   );
-  const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const connect = useCallback(() => {
+  useEffect(() => {
+    setEntries([]);
+    setStatus("disconnected");
     if (!enabled || !accountId) return;
 
+    let socket: WebSocket | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const base = `${protocol}//${window.location.host}`;
-    const url = `${base}/ws/events?account_id=${encodeURIComponent(accountId)}`;
+    const url = `${protocol}//${window.location.host}/ws/events?account_id=${encodeURIComponent(accountId)}`;
 
-    setStatus("connecting");
+    function reconnect() {
+      setStatus("disconnected");
+      retry = setTimeout(connect, 5000);
+    }
 
-    try {
-      const ws = new WebSocket(url);
-      wsRef.current = ws;
-
-      ws.onopen = () => setStatus("connected");
-
-      ws.onmessage = (event) => {
+    function connect() {
+      setStatus("connecting");
+      try {
+        socket = new WebSocket(url);
+      } catch {
+        reconnect();
+        return;
+      }
+      socket.onopen = () => setStatus("connected");
+      socket.onclose = reconnect;
+      socket.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data) as SyncLogEntry;
           if (data.account_id && data.account_id !== accountId) return;
           setEntries((prev) => [data, ...prev].slice(0, MAX_ENTRIES));
         } catch {
-          // ignore malformed messages
+          // Ignore malformed messages.
         }
       };
-
-      ws.onerror = () => {
-        // will trigger onclose
-      };
-
-      ws.onclose = () => {
-        setStatus("disconnected");
-        wsRef.current = null;
-        // exponential backoff reconnect
-        reconnectTimer.current = setTimeout(connect, 5000);
-      };
-    } catch {
-      setStatus("disconnected");
-      reconnectTimer.current = setTimeout(connect, 5000);
     }
-  }, [accountId, enabled]);
 
-  useEffect(() => {
-    setEntries([]);
     connect();
     return () => {
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
-      wsRef.current?.close();
+      clearTimeout(retry);
+      if (socket) {
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onclose = null;
+        socket.close();
+      }
     };
-  }, [connect]);
+  }, [accountId, enabled]);
 
   const clearEntries = useCallback(() => setEntries([]), []);
-
   return { entries, status, clearEntries };
 }

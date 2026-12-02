@@ -1,7 +1,7 @@
 """Desktop window host for the tray application.
 
 The tray process owns backend lifecycle and status polling. The desktop
-window runs in a persistent child process so pywebview's GUI event loop does
+window runs in a separate child process so pywebview's GUI event loop does
 not compete with pystray's event loop.
 """
 
@@ -272,19 +272,24 @@ def _make_hide_on_close_handler(
     return _hide_window
 
 
+def _restore_window(window: Any, url: str) -> None:
+    if url:
+        window.load_url(url)
+    window.restore()
+    window.show()
+    bring_desktop_window_to_front(window)
+
+
 class DesktopWindowControlServer:
     """Small authenticated loopback channel used by the tray to reuse a window."""
 
     def __init__(
         self,
-        window: Any,
         control_file: Path,
-        *,
-        foreground_activator: Callable[[Any], bool] = bring_desktop_window_to_front,
+        show: Callable[[str], None],
     ) -> None:
-        self._window = window
         self._control_file = Path(control_file)
-        self._foreground_activator = foreground_activator
+        self._show = show
         self._token = secrets.token_urlsafe(32)
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -340,11 +345,7 @@ class DesktopWindowControlServer:
                     if payload.get("action") != "show":
                         raise ValueError("unsupported desktop control action")
                     url = str(payload.get("url") or "").strip()
-                    if url:
-                        self._window.load_url(url)
-                    self._window.restore()
-                    self._window.show()
-                    self._foreground_activator(self._window)
+                    self._show(url)
                     response = {"ok": True}
                 except Exception as exc:
                     response = {"ok": False, "error": type(exc).__name__}
@@ -603,10 +604,12 @@ def run_desktop_window(
             on_reopen=lambda: bring_desktop_window_to_front(window),
         )
     closing_event = getattr(getattr(window, "events", None), "closing", None)
-    if closing_event is not None:
+    # Windows releases the whole UI process on close. The tray owns sync
+    # and remains available to create another window.
+    if closing_event is not None and sys.platform != "win32":
         window.events.closing += _make_hide_on_close_handler(window)
     control_server = (
-        DesktopWindowControlServer(window, control_file)
+        DesktopWindowControlServer(control_file, lambda target: _restore_window(window, target))
         if control_file is not None
         else None
     )
