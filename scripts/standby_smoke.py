@@ -102,13 +102,33 @@ def check_window(binary: Path, root: Path, port: int) -> None:
     print("原生窗口首屏通过并已自行关窗", flush=True)
 
 
+async def seed_cli_account(root: Path) -> None:
+    """未登录的首屏验证结束后，为原生 CLI 的账号归属检查登记一条无凭据测试记录。"""
+    from src.core.config import ConfigManager
+    from src.db.models import Account, LEGACY_ACCOUNT_ID
+    from src.db.session import dispose_engines, get_session_maker
+    config = ConfigManager.get().config
+    assert not config.cloud_access_allowed
+    assert config.database_url == "sqlite+aiosqlite:///" + (root / "larksync.db").as_posix()
+    try:
+        async with get_session_maker()() as session:
+            session.add(Account(id=LEGACY_ACCOUNT_ID, app_profile_id="standby-synthetic",
+                                open_id="synthetic", tenant_metadata_updated_at=time.time(),
+                                created_at=time.time(), updated_at=time.time()))
+            await session.commit()
+    finally:
+        await dispose_engines()
+
+
 def check_cli(binary: Path, root: Path, port: int) -> None:
     from src.db.models import LEGACY_ACCOUNT_ID
     cli = binary.with_name("LarkSyncCLI.exe")
     proc = subprocess.run([str(cli), "--account-id", LEGACY_ACCOUNT_ID, "--base-url",
                            f"http://127.0.0.1:{port}", "check"], cwd=root, capture_output=True,
                           timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
-    assert proc.returncode == 0, f"CLI 检查失败 {proc.returncode}"
+    if proc.returncode:
+        code = json.loads(proc.stdout).get("error_code") if proc.stdout else proc.returncode
+        raise AssertionError(f"CLI 检查失败 {code}")
     status = json.loads(proc.stdout)["result"]
     assert status["health"]["ok"] and status["tasks"]["count"] == 9
     assert not status["token_present"]
@@ -212,6 +232,8 @@ def run(root: Path, binary: Path, *, window: bool, long_idle: bool, large: bool,
         assert len(control("watch_ready")) == 5
         if window:
             check_window(binary, root, port)
+            asyncio.run(seed_cli_account(root))
+            check_cli(binary, root, port)
         check_websocket(root, port)
         start = time.monotonic()
         wait(sleeping, 60)
