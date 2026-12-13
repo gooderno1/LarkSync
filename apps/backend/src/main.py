@@ -160,8 +160,12 @@ def _build_lifespan(
             except Exception:
                 logger.exception("问题实时游标初始化失败，已降级为后台增量处理")
         await log_maintenance_service_instance.start()
+        standby = getattr(app.state, "desktop_standby", None)
+        if standby is not None:
+            await standby.prepare()
         await sync_scheduler_instance.start()
         await update_scheduler_instance.start()
+        app.state.maintenance_busy = False
         problem_backfill_task = asyncio.create_task(
             _backfill_problem_sources(app),
             name="problem-source-backfill",
@@ -170,10 +174,13 @@ def _build_lifespan(
             _backfill_tenant_metadata(),
             name="tenant-metadata-backfill",
         )
+        app.state.tenant_backfill = tenant_backfill_task
         _log_frontend_mount_status()
         try:
             yield
         finally:
+            if standby is not None:
+                await standby.stop()
             problem_backfill_task.cancel()
             tenant_backfill_task.cancel()
             try:
@@ -220,6 +227,7 @@ async def _backfill_problem_sources(app: FastAPI) -> None:
     file_verifier = ProblemFileVerificationService()
     while True:
         try:
+            app.state.maintenance_busy = True
             result = await refresh(event_limit=20)
             if result.events_seen:
                 logger.debug(
@@ -240,11 +248,13 @@ async def _backfill_problem_sources(app: FastAPI) -> None:
                 verified = await file_verifier.reconcile()
                 if verified.resolved:
                     logger.info("文件一致性核验自动结案: resolved={}", verified.resolved)
+            app.state.maintenance_busy = result.events_seen >= 20
             await asyncio.sleep(2 if result.events_seen >= 20 else 15)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("统一问题增量处理失败，30 秒后重试")
+            app.state.maintenance_busy = False
             await asyncio.sleep(30)
 
 
@@ -394,6 +404,7 @@ def create_app(
         return response
 
     app.state.sync_scheduler = sync_scheduler_instance
+    app.state.watcher_manager = watcher_manager_instance
     app.state.sync_runner = sync_runner_service
     app.state.sync_task_service = sync_task_service_instance
     app.state.conflict_service = conflict_service_instance

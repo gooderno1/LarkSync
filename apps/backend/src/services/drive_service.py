@@ -207,6 +207,7 @@ class DriveService:
         *,
         skip_folder: Callable[[tuple[str, ...]], bool] | None = None,
         _relative_parts: tuple[str, ...] = (),
+        on_file: Callable[[DriveNode, tuple[str, ...]], None] | None = None,
     ) -> DriveNode:
         visited = visited or set()
         if folder_token in visited or (skip_folder and skip_folder(_relative_parts)):
@@ -227,21 +228,26 @@ class DriveService:
             children=[],
         )
 
+        seen_pages: set[str] = set()
         page_token: str | None = None
         while True:
             file_list = await self.list_files(folder_token, page_token=page_token)
             discover_items(len(file_list.files), phase="scanning_cloud")
             for item in file_list.files:
                 child = await self._build_node(
-                    item, visited, skip_folder=skip_folder,
+                    item, visited, skip_folder=skip_folder, on_file=on_file,
                     relative_parts=(*_relative_parts, item.name),
                 )
-                node.children.append(child)
+                if on_file is not None and child.type != "folder":
+                    on_file(child, _relative_parts)
+                else:
+                    node.children.append(child)
 
             if not file_list.has_more:
                 break
-            if not file_list.next_page_token:
-                break
+            if not file_list.next_page_token or file_list.next_page_token in seen_pages:
+                raise RuntimeError("云端分页游标缺失或重复，终止本次扫描以保护本地文件")
+            seen_pages.add(file_list.next_page_token)
             page_token = file_list.next_page_token
         return node
 
@@ -249,6 +255,7 @@ class DriveService:
         self, item: DriveFile, visited: set[str], *,
         skip_folder: Callable[[tuple[str, ...]], bool] | None = None,
         relative_parts: tuple[str, ...] = (),
+        on_file: Callable[[DriveNode, tuple[str, ...]], None] | None = None,
     ) -> DriveNode:
         if item.type == "shortcut" and item.shortcut_info:
             target_token = item.shortcut_info.target_token or item.token
@@ -259,7 +266,7 @@ class DriveService:
                     name=item.name,
                     parent_token=item.parent_token,
                     visited=visited,
-                    skip_folder=skip_folder,
+                    skip_folder=skip_folder, on_file=on_file,
                     _relative_parts=relative_parts,
                 )
             return DriveNode(
@@ -280,7 +287,7 @@ class DriveService:
                 name=item.name,
                 parent_token=item.parent_token,
                 visited=visited,
-                skip_folder=skip_folder,
+                skip_folder=skip_folder, on_file=on_file,
                 _relative_parts=relative_parts,
             )
 

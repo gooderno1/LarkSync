@@ -225,7 +225,6 @@ async def test_stream_read_authenticates_rate_limits_retries_and_closes():
         max_retries=2, backoff_base=0.0,
         config=AppConfig(runtime_profile=RuntimeProfile.live_readonly),
     )
-    await client._client.aclose()
     client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     try:
         async with client.stream("GET", "https://open.feishu.cn/mock") as response:
@@ -278,3 +277,33 @@ async def test_request_audit_excludes_authorization_and_payload(tmp_path) -> Non
     assert "Authorization" not in serialized
     assert "must-not-be-logged" not in serialized
     assert "folder_token" not in serialized
+
+
+
+@pytest.mark.asyncio
+async def test_only_first_allowed_request_constructs_http_client_off_event_loop(monkeypatch):
+    import asyncio
+    import threading
+
+    builds = []
+    event_thread = threading.get_ident()
+
+    def build(**kwargs):
+        builds.append(threading.get_ident())
+        return FakeHttpClient([_response(200, {"code": 0})])
+
+    monkeypatch.setattr(httpx, "AsyncClient", build)
+    denied = FeishuClient(auth_service=FakeAuthService(),
+                          config=AppConfig(runtime_profile=RuntimeProfile.synthetic_test))
+    with pytest.raises(CloudAccessDenied):
+        await denied.request("GET", "https://example.invalid")
+    await denied.close()
+    client = FeishuClient(auth_service=FakeAuthService(), rate_limiter=FakeRateLimiter(),
+                          config=AppConfig(runtime_profile=RuntimeProfile.live_readonly))
+    assert builds == []
+    try:
+        await asyncio.gather(*(client.request("GET", "https://example.invalid") for _ in range(4)))
+        assert len(builds) == 1 and builds[0] != event_thread
+        assert client._client.calls == 4
+    finally:
+        await client.close()

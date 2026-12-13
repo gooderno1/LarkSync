@@ -77,6 +77,20 @@ class SyncTaskCheckStateService:
             last_error=last_error,
         )
 
+    async def record_idle_upload(self, task_id: str, last: float, count: int) -> None:
+        from sqlalchemy import update
+        async with self._session_maker() as session:
+            await session.execute(
+                update(SyncTaskCheckState)
+                .where(SyncTaskCheckState.task_id == task_id,
+                       SyncTaskCheckState.direction == "upload",
+                       SyncTaskCheckState.updated_at < last)
+                .values(started_at=last, finished_at=last, updated_at=last, state="no_change",
+                        consecutive_no_change=SyncTaskCheckState.consecutive_no_change + count,
+                        change_count=0, last_error=None)
+            )
+            await session.commit()
+
     async def get_many(self, task_ids: list[str]) -> dict[str, SyncTaskCheckStateItem]:
         if not task_ids:
             return {}

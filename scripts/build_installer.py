@@ -317,6 +317,12 @@ def step_generate_icons() -> None:
         generate_macos_development_app_icon,
     )
     icons = generate_icons(force=True)
+    if sys.platform == "win32":
+        from PIL import Image
+        for state in ("idle", "syncing", "paused", "error"):
+            path = icons[state]
+            with Image.open(path) as icon:
+                icon.save(path.with_suffix(".ico"), format="ICO")
     macos_icon = generate_macos_app_icon(force=True)
     macos_dev_icon = generate_macos_development_app_icon(force=True)
     _ensure_windows_icon()

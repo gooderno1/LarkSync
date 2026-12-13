@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import math
 from dataclasses import dataclass
 from datetime import datetime, time as dt_time, timedelta
 
@@ -23,6 +24,12 @@ class ScheduleSnapshot:
     download_interval_value: float
     download_interval_unit: SyncIntervalUnit
     download_daily_time: str
+
+
+def advance_idle_upload(due: float, interval: float, cutoff: float) -> tuple[float, int]:
+    """只越过确认没有事件的上传检查，保持原相位。"""
+    skipped = max(0, math.ceil((cutoff - due) / interval))
+    return due + skipped * interval, skipped
 
 
 class SyncScheduler:
@@ -52,6 +59,43 @@ class SyncScheduler:
         self._worker_stagger_seconds = max(0.0, worker_stagger_seconds)
         self._run_semaphore = asyncio.Semaphore(max(1, max_concurrent_scheduled_runs))
 
+        self._deadlines: dict[str, dict[str, float]] = {"upload": {}, "download": {}}
+        self._restored: dict[str, dict[str, float]] = {"upload": {}, "download": {}}
+        self._warm = False
+
+    def restore_deadlines(self, deadlines: dict[str, dict[str, float]]) -> None:
+        self._restored = {k: dict(deadlines[k]) for k in ("upload", "download")}
+        self._warm = True
+
+    def idle_deadlines(self) -> dict[str, dict[str, float]] | None:
+        # 等信号量、扫描、检查、写检查点、首次错峰启动都不算空闲。
+        for direction, workers, tasks in (
+            ("upload", self._upload_workers, self._upload_task_meta),
+            ("download", self._download_workers, self._download_task_meta),
+        ):
+            if workers.keys() != tasks.keys() or workers.keys() != self._deadlines[direction].keys():
+                return None
+        return {k: dict(v) for k, v in self._deadlines.items()}
+
+    @property
+    def busy_slots(self) -> set[tuple[str, str]]:
+        return {(d, k) for d, group in (("upload", self._upload_workers), ("download", self._download_workers))
+                for k in group if k not in self._deadlines[d]}
+
+    async def record_idle_checks(self, task_id: str, last: float, count: int) -> None:
+        """恢复期间合并没有文件事件、没有删除任务的检查，只回写一次。"""
+        service = getattr(self._runner, "_check_state_service", None)
+        if service is not None:
+            await service.record_idle_upload(task_id, last, count)
+        await self._checkpoint_service.mark_attempt(task_id, "upload", last)
+
+    async def _wait_slot(self, direction: str, task_id: str, due: float) -> bool:
+        self._deadlines[direction][task_id] = due
+        try:
+            return await self._wait_for_stop(max(0.0, due - time.time()))
+        finally:
+            self._deadlines[direction].pop(task_id, None)
+
     async def start(self) -> None:
         if self._upload_task or self._download_task:
             return
@@ -60,6 +104,9 @@ class SyncScheduler:
             return
         self._stop_event.clear()
         await self._ensure_watchers()
+        standby = getattr(self._runner, "desktop_standby", None)
+        if standby is not None:
+            await standby.start()
         self._upload_task = asyncio.create_task(self._upload_loop())
         self._download_task = asyncio.create_task(self._download_loop())
         logger.info("同步调度器已启动")
@@ -120,7 +167,7 @@ class SyncScheduler:
                     self._runner.ensure_watcher(task)
 
     async def _upload_loop(self) -> None:
-        if await self._wait_for_stop(self._startup_grace_seconds):
+        if not self._warm and await self._wait_for_stop(self._startup_grace_seconds):
             return
         while not self._stop_event.is_set():
             try:
@@ -133,7 +180,7 @@ class SyncScheduler:
                 break
 
     async def _download_loop(self) -> None:
-        if await self._wait_for_stop(self._startup_grace_seconds):
+        if not self._warm and await self._wait_for_stop(self._startup_grace_seconds):
             return
         while not self._stop_event.is_set():
             try:
@@ -190,7 +237,8 @@ class SyncScheduler:
             )
 
     async def _run_upload_worker(self, task_id: str, *, initial_delay: float = 0.0) -> None:
-        if initial_delay > 0 and await self._wait_for_stop(initial_delay):
+        restored = self._restored["upload"].pop(task_id, None)
+        if restored is None and initial_delay > 0 and await self._wait_for_stop(initial_delay):
             return
         schedule_key: tuple[object, ...] | None = None
         last_daily_run: datetime | None = None
@@ -219,7 +267,11 @@ class SyncScheduler:
                 )
                 if not interval_schedule_initialized:
                     interval_schedule_initialized = True
-                    if await self._wait_for_remaining_interval(
+                    if restored is not None:
+                        if await self._wait_slot("upload", task_id, restored):
+                            return
+                        restored = None
+                    elif await self._wait_for_remaining_interval(
                         task,
                         direction="upload",
                         interval_seconds=interval_seconds,
@@ -238,10 +290,10 @@ class SyncScheduler:
                         "upload",
                         time.time(),
                     )
-                if await self._wait_for_stop(interval_seconds):
+                if await self._wait_slot("upload", task_id, time.time() + interval_seconds):
                     return
                 continue
-            next_run = _next_daily_run(
+            next_run = datetime.fromtimestamp(restored) if restored is not None else _next_daily_run(
                 snapshot.upload_daily_time,
                 interval_days=_safe_days(snapshot.upload_interval_value),
                 last_run=last_daily_run,
@@ -253,7 +305,8 @@ class SyncScheduler:
                 next_run.strftime("%Y-%m-%d %H:%M:%S"),
                 int(wait_seconds),
             )
-            if await self._wait_for_stop(wait_seconds):
+            restored = None
+            if await self._wait_slot("upload", task_id, next_run.timestamp()):
                 return
             task = self._upload_task_meta.get(task_id)
             if task is None or not _should_upload(task):
@@ -264,7 +317,8 @@ class SyncScheduler:
             last_daily_run = next_run
 
     async def _run_download_worker(self, task_id: str, *, initial_delay: float = 0.0) -> None:
-        if initial_delay > 0 and await self._wait_for_stop(initial_delay):
+        restored = self._restored["download"].pop(task_id, None)
+        if restored is None and initial_delay > 0 and await self._wait_for_stop(initial_delay):
             return
         schedule_key: tuple[object, ...] | None = None
         last_daily_run: datetime | None = None
@@ -292,7 +346,11 @@ class SyncScheduler:
                 )
                 if not interval_schedule_initialized:
                     interval_schedule_initialized = True
-                    if await self._wait_for_remaining_interval(
+                    if restored is not None:
+                        if await self._wait_slot("download", task_id, restored):
+                            return
+                        restored = None
+                    elif await self._wait_for_remaining_interval(
                         task,
                         direction="download",
                         interval_seconds=interval_seconds,
@@ -311,10 +369,10 @@ class SyncScheduler:
                         "download",
                         time.time(),
                     )
-                if await self._wait_for_stop(interval_seconds):
+                if await self._wait_slot("download", task_id, time.time() + interval_seconds):
                     return
                 continue
-            next_run = _next_daily_run(
+            next_run = datetime.fromtimestamp(restored) if restored is not None else _next_daily_run(
                 snapshot.download_daily_time,
                 interval_days=_safe_days(snapshot.download_interval_value),
                 last_run=last_daily_run,
@@ -326,7 +384,8 @@ class SyncScheduler:
                 next_run.strftime("%Y-%m-%d %H:%M:%S"),
                 int(wait_seconds),
             )
-            if await self._wait_for_stop(wait_seconds):
+            restored = None
+            if await self._wait_slot("download", task_id, next_run.timestamp()):
                 return
             task = self._download_task_meta.get(task_id)
             if task is None or not _should_download(task):
@@ -360,7 +419,7 @@ class SyncScheduler:
             direction,
             int(remaining),
         )
-        return await self._wait_for_stop(remaining)
+        return await self._wait_slot(direction, task.id, float(last_attempt) + interval_seconds)
 
     async def _wait_for_stop(self, timeout: float) -> bool:
         try:

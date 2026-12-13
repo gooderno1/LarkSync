@@ -11,7 +11,6 @@ import json
 import os
 import subprocess
 import sys
-from html import escape
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -328,6 +327,7 @@ def _mac_working_directory() -> Path:
 
 
 def _plist_string(value: str) -> str:
+    from html import escape
     return f"<string>{escape(value, quote=True)}</string>"
 
 

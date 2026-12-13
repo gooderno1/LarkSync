@@ -78,7 +78,12 @@ def task_supports_direction(task: SyncTaskItem, direction: SyncDirection) -> boo
 
 
 def effective_sync_mode(task: SyncTaskItem, path: Path) -> str:
-    relative = _relative_key(task, path)
+    if not task.path_sync_rules:
+        return task.sync_mode
+    return _mode_for_key(task, _relative_key(task, path))
+
+
+def _mode_for_key(task: SyncTaskItem, relative: str | None) -> str:
     best: tuple[int, int] = (-1, -1)
     mode = task.sync_mode
     for rule in task.path_sync_rules:
@@ -93,9 +98,8 @@ def effective_sync_mode(task: SyncTaskItem, path: Path) -> str:
 
 
 def path_supports_direction(task: SyncTaskItem, path: Path, direction: SyncDirection) -> bool:
-    return _relative_key(task, path) is not None and mode_supports_direction(
-        effective_sync_mode(task, path), direction,
-    )
+    relative = _relative_key(task, path)
+    return relative is not None and mode_supports_direction(_mode_for_key(task, relative), direction)
 
 
 def task_for_path(task: SyncTaskItem, path: Path) -> SyncTaskItem:

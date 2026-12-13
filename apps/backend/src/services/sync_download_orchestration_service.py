@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
@@ -10,6 +11,7 @@ from src.core.error_text import describe_exception
 from src.services.bitable_service import BitableService
 from src.services.docx_service import DocxService
 from src.services.drive_service import DriveNode, DriveService
+from src.services.download_manifest import DownloadManifest
 from src.services.export_task_service import ExportTaskService
 from src.services.file_downloader import FileDownloader
 from src.services.file_uploader import FileUploader
@@ -19,7 +21,7 @@ from src.services.sync_download_support_service import (
     DownloadCandidate,
     build_legacy_docx_placeholder_refresh_revision,
 )
-from src.services.sync_link_service import SyncLinkItem, SyncLinkService
+from src.services.sync_link_service import SyncLinkItem, SyncLinkService, stream_task_links
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_runtime import begin_phase, observe_item, advance_item
 from src.services.sync_task_service import SyncTaskItem
@@ -142,10 +144,12 @@ class SyncDownloadOrchestrationService:
         selected_cloud_tokens: set[str] | None = None,
         force_paths: set[str] | None = None,
     ) -> None:
+        manifest = None
         try:
+            manifest = DownloadManifest(lambda node, folder: self._build_download_candidate(task, node, folder))
             begin_phase("scanning_cloud", direction="download")
             tree = await runtime.drive_service.scan_folder(
-                task.cloud_folder_token, name=task.name or "同步根目录",
+                task.cloud_folder_token, name=task.name or "同步根目录", on_file=manifest.on_file,
                 skip_folder=lambda parts: self._should_ignore_path(
                     task, Path(task.local_path).joinpath(*(sanitize_path_segment(part) for part in parts)),
                 ),
@@ -153,59 +157,47 @@ class SyncDownloadOrchestrationService:
             begin_phase("checking", direction="download")
             folders = list(self._flatten_folders(tree))
             await self._sync_cloud_folder_links(task, folders)
-            files = list(self._flatten_files(tree))
-            logger.debug(
-                "下载阶段: task_id={} folders={} files={}",
-                task.id,
-                len(folders),
-                len(files),
-            )
-            link_map = self._build_link_map(files, task.local_path)
-            persisted_links = await runtime.link_service.list_by_task(task.id)
-            link_map = self._merge_synced_link_map(link_map, persisted_links)
-            persisted_by_path = {item.local_path: item for item in persisted_links}
-            candidates = [
-                self._build_download_candidate(task, node, relative_dir)
-                for node, relative_dir in files
-            ]
-            candidates = [
-                item for item in candidates if not self._should_ignore_path(task, item.target_path)
-            ]
-            candidates = await self._hydrate_export_sub_ids(
-                candidates,
-                runtime.drive_service,
-                sheet_service=runtime.sheet_service,
-                bitable_service=runtime.bitable_service,
-            )
-            selected_candidates, duplicated_candidates = self._select_download_candidates(
-                candidates,
-                persisted_by_path,
-            )
-            selected_candidates = [item for item in selected_candidates if path_supports_direction(task, item.target_path, "download")]
-            duplicated_candidates = [item for item in duplicated_candidates if path_supports_direction(task, item.target_path, "download")]
-            if selected_paths or selected_cloud_tokens:
-                selected_candidates = [
-                    item
-                    for item in selected_candidates
-                    if self._matches_download_selection(
-                        item,
-                        selected_paths=selected_paths,
-                        selected_cloud_tokens=selected_cloud_tokens,
-                    )
-                ]
-                duplicated_candidates = [
-                    item
-                    for item in duplicated_candidates
-                    if self._matches_download_selection(
-                        item,
-                        selected_paths=selected_paths,
-                        selected_cloud_tokens=selected_cloud_tokens,
-                    )
-                ]
+            # 老的树形数据源仍可把文件放在 children 中。流式数据源只保留文件夹。
+            for node, relative in self._flatten_files(tree):
+                manifest.add(node, relative)
+            del tree
+            logger.debug("下载阶段: task_id={} folders={} files={}", task.id, len(folders), manifest.count)
             known_cloud_tokens = self._folder_cloud_tokens(folders)
-            known_cloud_tokens.update(item.effective_token for item in candidates)
             selected_cloud_paths = self._build_cloud_folder_paths(task, folders)
-            selected_cloud_paths.update(str(item.target_path) for item in candidates)
+            del folders
+            persisted_links = [item async for item in stream_task_links(runtime.link_service, task.id)]
+            persisted_by_path = {item.local_path: item for item in persisted_links}
+            link_map: dict[str, Path] = {}
+
+            def choose(first: DownloadCandidate, second: DownloadCandidate) -> DownloadCandidate:
+                winners, _ = self._select_download_candidates([first, second], persisted_by_path)
+                return winners[0]
+
+            for batch in manifest.batches():
+                link_map.update(self._build_link_map(
+                    [(node, folder) for _, node, folder in batch], task.local_path,
+                ))
+                indexed = []
+                for seq, node, folder in batch:
+                    candidate = self._build_download_candidate(task, node, folder)
+                    if not self._should_ignore_path(task, candidate.target_path):
+                        indexed.append((seq, candidate))
+                enriched = await self._hydrate_export_sub_ids(
+                    [item for _, item in indexed], runtime.drive_service,
+                    sheet_service=runtime.sheet_service, bitable_service=runtime.bitable_service,
+                )
+                for (seq, _), item in zip(indexed, enriched, strict=True):
+                    known_cloud_tokens.add(item.effective_token)
+                    selected_cloud_paths.add(str(item.target_path))
+                    included = path_supports_direction(task, item.target_path, "download")
+                    if included and (selected_paths or selected_cloud_tokens):
+                        included = self._matches_download_selection(
+                            item, selected_paths=selected_paths,
+                            selected_cloud_tokens=selected_cloud_tokens,
+                        )
+                    manifest.consider(seq, item, included, choose)
+                await asyncio.sleep(0)
+            link_map = self._merge_synced_link_map(link_map, persisted_links)
             if allow_deletes:
                 await self._enqueue_cloud_missing_deletes(
                     task=task,
@@ -214,10 +206,11 @@ class SyncDownloadOrchestrationService:
                     cloud_paths=selected_cloud_paths,
                     known_cloud_tokens=known_cloud_tokens,
                 )
-            status.total_files = len(selected_candidates) + len(duplicated_candidates)
+            del persisted_links, selected_cloud_paths
+            status.total_files = manifest.total
             begin_phase("downloading", direction="download", total=status.total_files)
 
-            for duplicated in duplicated_candidates:
+            for duplicated in manifest.candidates(duplicates=True):
                 observe_item(str(duplicated.target_path))
                 status.skipped_files += 1
                 self._record_event(
@@ -241,7 +234,7 @@ class SyncDownloadOrchestrationService:
                 )
                 advance_item()
 
-            for candidate in selected_candidates:
+            for candidate in manifest.candidates():
                 observe_item(str(candidate.target_path))
                 await self._download_candidate(
                     task=task,
@@ -264,6 +257,8 @@ class SyncDownloadOrchestrationService:
                     known_cloud_tokens=known_cloud_tokens,
                 )
         finally:
+            if manifest is not None:
+                manifest.close()
             await self._close_owned_services(runtime)
 
     async def _download_candidate(

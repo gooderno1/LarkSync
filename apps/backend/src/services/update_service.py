@@ -18,12 +18,9 @@ from pydantic import BaseModel
 from src.core.config import ConfigManager
 from src.core.paths import update_data_dir, update_logs_dir
 from src.core.version import get_version
+from src.core.installer_version import extract_installer_version
 
 _VERSION_RE = re.compile("^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-dev\\.(\\d+))?$")
-_INSTALLER_VERSION_RE = re.compile(
-    r"LarkSync(?:-Setup)?-(v?\d+\.\d+\.\d+(?:-dev\.\d+)?)(?:-[A-Za-z0-9_]+)?\.(?:exe|dmg)$",
-    re.IGNORECASE,
-)
 
 
 class UpdateAsset(BaseModel):
@@ -85,17 +82,6 @@ def is_newer_version(latest: str, current: str) -> bool:
     if latest_dev is None and current_dev is None:
         return False
     return (latest_dev or 0) > (current_dev or 0)
-
-
-def extract_installer_version(path: str | None) -> str | None:
-    if not path:
-        return None
-    name = Path(str(path)).name
-    match = _INSTALLER_VERSION_RE.search(name)
-    if not match:
-        return None
-    version = match.group(1)
-    return version if version.startswith("v") else f"v{version}"
 
 
 def parse_sha256_digest_field(value: object) -> str | None:

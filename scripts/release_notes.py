@@ -176,7 +176,8 @@ def collect_devlog_sections_for_release(
 ) -> list[DevelopmentLogSection]:
     target = normalize_version(target_version)
     prefix = f"{target}-dev."
-    return [section for section in sections if section.version.startswith(prefix)]
+    stable = [section for section in sections if section.version == target]
+    return stable or [section for section in sections if section.version.startswith(prefix)]
 
 
 def collect_devlog_sections_for_entries(

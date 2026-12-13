@@ -24,8 +24,6 @@ import threading
 import time
 import webbrowser
 import json
-import urllib.request
-import urllib.error
 import argparse
 from pathlib import Path
 from typing import Any, Callable
@@ -54,7 +52,6 @@ from apps.tray.config import (
     get_logs_url,
     _is_port_active,
 )
-from apps.tray.backend_manager import BackendManager
 from apps.tray.desktop_window import (
     DEFAULT_MIN_HEIGHT,
     DEFAULT_MIN_WIDTH,
@@ -78,9 +75,7 @@ from apps.tray.autostart import (
 from apps.tray import notifier
 from apps.tray import windows_install_helper
 from src.core.paths import update_data_dir, update_logs_dir
-from src.core.config import ConfigManager, RuntimeProfile
-from src.core.runtime_safety import validate_runtime_environment
-from src.services.update_service import extract_installer_version as _extract_release_installer_version
+from src.core.installer_version import extract_installer_version as _extract_release_installer_version
 
 
 def _sanitize_runtime_pythonpath() -> None:
@@ -123,7 +118,6 @@ _sanitize_runtime_pythonpath()
 _TRAY_IMPORT_ERROR: str | None = None
 try:
     import pystray
-    from PIL import Image
     HAS_TRAY = True
 except Exception as exc:
     _TRAY_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
@@ -502,15 +496,40 @@ def _kill_process_tree(pid: int) -> None:
         pass
 
 
+def _use_standby(dev_mode: bool) -> bool:
+    return (sys.platform == "win32" and not dev_mode
+            and os.getenv("LARKSYNC_RUNTIME_PROFILE", "") in {"", "production", "synthetic_test"}
+            and not _truthy_env(os.getenv("LARKSYNC_KEEP_BACKEND_RUNNING"))
+            and (getattr(sys, "frozen", False) or _truthy_env(os.getenv("LARKSYNC_TEST_STANDBY"))))
+
+
+class _PackagedIcon:
+    """pystray 在 Windows 上通过 save(file, format="ICO") 取得图标。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def save(self, file: Any, format: str) -> None:
+        if format != "ICO":
+            raise ValueError(format)
+        file.write(self.path.read_bytes())
+
+
 class LarkSyncTray:
     """LarkSync 系统托盘应用。"""
 
     _window_lock = threading.Lock()
     _activation_server: DesktopWindowControlServer | None = None
 
-    def __init__(self, dev_mode: bool = False) -> None:
+    def __init__(self, dev_mode: bool = False, *, standby_smoke: bool = False) -> None:
+        self._standby_smoke = standby_smoke
         self._dev_mode = dev_mode
-        self._backend = BackendManager(dev_mode=dev_mode)
+        if _use_standby(dev_mode):
+            from apps.tray.standby import StandbyBackend
+            self._backend = StandbyBackend(self._window_open)
+        else:
+            from apps.tray.backend_manager import BackendManager
+            self._backend = BackendManager(dev_mode=dev_mode)
         self._vite_process: subprocess.Popen | None = None
         self._desktop_window_process: subprocess.Popen | None = None
         self._desktop_window_control_file: Path | None = None
@@ -521,7 +540,8 @@ class LarkSyncTray:
         self._last_conflict_count: int = 0
 
         # 确保图标已生成
-        generate_icons()
+        if not getattr(sys, "frozen", False):
+            generate_icons()
 
     # ---- 公共方法 ----
 
@@ -542,7 +562,8 @@ class LarkSyncTray:
         self._running = True
 
         try:
-            repair_autostart_if_needed()
+            if not self._standby_smoke:
+                repair_autostart_if_needed()
         except Exception:
             pass
 
@@ -558,7 +579,16 @@ class LarkSyncTray:
         print(f"正在启动 LarkSync 后端（{mode_label}模式）...")
         success = self._backend.start(wait=True)
 
-        if success:
+        if (not success and not self._standby_smoke
+                and getattr(self._backend, "listener_unavailable", False)
+                and os.getenv("LARKSYNC_RUNTIME_PROFILE", "production") == "production"):
+            # 保留从相同数据目录复用外部后端的旧入口，复用前由原管理器核验。
+            from apps.tray.backend_manager import BackendManager
+            self._backend = BackendManager(dev_mode=False)
+            success = self._backend.start(wait=True)
+        if self._standby_smoke and not success:
+            raise RuntimeError("隔离后台未启动")
+        if success and not self._standby_smoke:
             # dev 模式：等待 Vite 端口就绪后再打开浏览器
             if self._dev_mode:
                 print("等待 Vite 前端就绪...")
@@ -581,7 +611,7 @@ class LarkSyncTray:
                 else "桌面窗口已启动；关闭窗口后同步服务仍会在托盘中运行。",
                 category="startup",
             )
-        else:
+        elif not success:
             print("警告：后端启动失败，请检查日志。")
 
         if sys.platform == "win32":
@@ -803,6 +833,10 @@ class LarkSyncTray:
             self._activation_server.stop()
             self._activation_server = None
 
+    def _window_open(self) -> bool:
+        process = self._desktop_window_process
+        return process is not None and process.poll() is None
+
     def _open_desktop_window(self, url: str):
         with self._window_lock:
             return self._open_or_restore_window(url)
@@ -866,6 +900,7 @@ class LarkSyncTray:
     def _on_sync_now(self, icon=None, item=None) -> None:
         """触发所有启用任务立即运行。"""
         try:
+            import urllib.request
             # 获取任务列表
             req = urllib.request.Request(f"{BACKEND_URL}/sync/tasks")
             with urllib.request.urlopen(req, timeout=5) as resp:
@@ -1118,8 +1153,11 @@ class LarkSyncTray:
             time.sleep(STATUS_POLL_INTERVAL)
 
     def _fetch_tray_status(self) -> dict | None:
-        """获取后端 /tray/status 接口数据。"""
+        """获取本轮或休眠前最后一次托盘状态。"""
+        if hasattr(self._backend, "tray_status"):
+            return self._backend.tray_status()
         try:
+            import urllib.request
             req = urllib.request.Request(TRAY_STATUS_URL)
             with urllib.request.urlopen(req, timeout=3) as resp:
                 return json.loads(resp.read())
@@ -1141,6 +1179,15 @@ class LarkSyncTray:
     def _on_tray_ready(self, icon: Any) -> None:
         """让托盘后端显示图标，并在 macOS 上启用系统 Template 渲染。"""
         icon.visible = True
+        if getattr(self, "_standby_smoke", False):
+            # 测试实例只运行托盘消息循环，不打开窗口。自测超时自动退出。
+            deadline = time.monotonic() + 300
+            while self._running and time.monotonic() < deadline:
+                if (_data_dir() / "smoke-finished").exists():
+                    break
+                time.sleep(0.25)
+            icon.stop()
+            return
         self._mark_macos_template_icon()
 
     def _mark_macos_template_icon(self) -> bool:
@@ -1153,13 +1200,18 @@ class LarkSyncTray:
         setter(True)
         return True
 
-    def _load_icon(self, state: str) -> "Image.Image":
+    def _load_icon(self, state: str) -> Any:
         """加载指定状态的图标。"""
         icon_path = (
             get_macos_icon_path(state)
             if sys.platform == "darwin"
             else get_icon_path(state)
         )
+        if sys.platform == "win32" and icon_path and getattr(sys, "frozen", False):
+            ico = icon_path.with_suffix(".ico")
+            if ico.is_file():
+                return _PackagedIcon(ico)
+        from PIL import Image
         if icon_path and icon_path.is_file():
             return Image.open(str(icon_path))
         # fallback: 生成一个简单的彩色方块
@@ -1255,6 +1307,7 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="内部参数：启动桌面窗口宿主进程",
     )
+    parser.add_argument("--standby-smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--url", help=argparse.SUPPRESS)
     parser.add_argument("--title", default="LarkSync", help=argparse.SUPPRESS)
     parser.add_argument("--width", type=int, default=DEFAULT_WINDOW_WIDTH, help=argparse.SUPPRESS)
@@ -1292,30 +1345,45 @@ def main() -> None:
             )
         )
 
+    if args.standby_smoke and not (
+        _use_standby(args.dev)
+        and os.getenv("LARKSYNC_RUNTIME_PROFILE") == "synthetic_test"
+        and os.getenv("LARKSYNC_TOKEN_STORE") == "file"
+        and os.getenv("LARKSYNC_DATA_DIR")
+        and _int_env("LARKSYNC_BACKEND_PORT", DEFAULT_BACKEND_PORT) not in RESERVED_PRODUCTION_BACKEND_PORTS
+        and _int_env("LARKSYNC_LOCK_PORT", 48901) != 48901
+    ):
+        raise SystemExit("待机自测仅允许独立合成环境")
+
     _configure_macos_tray_activation_policy()
 
-    runtime_config = ConfigManager.get().config
-    lock_port = _int_env("LARKSYNC_LOCK_PORT", 48901)
-    production_backend_running = (
-        runtime_config.runtime_profile is not RuntimeProfile.production
-        and any(
-            _is_port_active(port, host="127.0.0.1")
-            for port in RESERVED_PRODUCTION_BACKEND_PORTS
+    # 托管工作进程在 launcher._validate_backend_runtime 中使用完整配置做同一检查。
+    if not _use_standby(args.dev):
+        from src.core.config import ConfigManager, RuntimeProfile
+        from src.core.runtime_safety import validate_runtime_environment
+
+        runtime_config = ConfigManager.get().config
+        lock_port = _int_env("LARKSYNC_LOCK_PORT", 48901)
+        production_backend_running = (
+            runtime_config.runtime_profile is not RuntimeProfile.production
+            and any(
+                _is_port_active(port, host="127.0.0.1")
+                for port in RESERVED_PRODUCTION_BACKEND_PORTS
+            )
         )
-    )
-    startup_issues = validate_runtime_environment(
-        runtime_config,
-        backend_port=_int_env("LARKSYNC_BACKEND_PORT", DEFAULT_BACKEND_PORT),
-        lock_port=lock_port,
-        runtime_data_dir=_data_dir(),
-        explicit_data_dir=bool((os.getenv("LARKSYNC_DATA_DIR") or "").strip()),
-        production_backend_running=production_backend_running,
-    )
-    if startup_issues:
-        print("LarkSync 运行配置安全检查失败：")
-        for issue in startup_issues:
-            print(f"- {issue}")
-        return
+        startup_issues = validate_runtime_environment(
+            runtime_config,
+            backend_port=_int_env("LARKSYNC_BACKEND_PORT", DEFAULT_BACKEND_PORT),
+            lock_port=lock_port,
+            runtime_data_dir=_data_dir(),
+            explicit_data_dir=bool((os.getenv("LARKSYNC_DATA_DIR") or "").strip()),
+            production_backend_running=production_backend_running,
+        )
+        if startup_issues:
+            print("LarkSync 运行配置安全检查失败：")
+            for issue in startup_issues:
+                print(f"- {issue}")
+            return
 
     if not _acquire_lock():
         print("LarkSync 已在运行中，请勿重复启动。")
@@ -1331,7 +1399,7 @@ def main() -> None:
         print("  退出: 托盘右键「退出」或 Ctrl+C")
         print("=" * 50)
 
-    app = LarkSyncTray(dev_mode=args.dev)
+    app = LarkSyncTray(dev_mode=args.dev, standby_smoke=args.standby_smoke)
     try:
         app.run()
     except KeyboardInterrupt:

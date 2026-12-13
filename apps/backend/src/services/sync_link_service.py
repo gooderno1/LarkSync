@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 from loguru import logger
@@ -31,6 +32,27 @@ class SyncLinkItem:
     resource_sync_revision: str | None = None
     placeholder_refresh_revision: str | None = None
     account_id: str = LEGACY_ACCOUNT_ID
+
+
+async def stream_task_links(service: SyncLinkService, task_id: str) -> AsyncIterator[SyncLinkItem]:
+    """新接口不吞掉中途失败。保留仅实现 list_by_task 的旧数据源。"""
+    if hasattr(service, "iter_by_task"):
+        async for link in service.iter_by_task(task_id):
+            yield link
+    else:
+        for link in await service.list_by_task(task_id):
+            yield link
+
+
+async def stream_local_signatures(
+    service: SyncLinkService, task_id: str,
+) -> AsyncIterator[tuple[str, int | None, float | None]]:
+    if hasattr(service, "iter_local_signatures"):
+        async for signature in service.iter_local_signatures(task_id):
+            yield signature
+    else:
+        async for link in stream_task_links(service, task_id):
+            yield link.local_path, link.local_size, link.local_mtime
 
 
 class SyncLinkService:
@@ -144,16 +166,42 @@ class SyncLinkService:
             logger.exception("同步映射读取失败，已忽略: {}", local_path)
             return None
 
-    async def list_by_task(self, task_id: str) -> list[SyncLinkItem]:
+    async def iter_local_signatures(
+        self, task_id: str, *, batch_size: int = 256,
+    ) -> AsyncIterator[tuple[str, int | None, float | None]]:
+        """上传预检只使用这三列，保留原有路径规范化和多账号隔离。"""
         session_maker = self._session_maker or get_session_maker()
+        stmt = select(SyncLink.local_path, SyncLink.local_size, SyncLink.local_mtime).where(
+            SyncLink.account_id == self._account_id(), SyncLink.task_id == task_id,
+        ).execution_options(yield_per=batch_size)
+        async with session_maker() as session:
+            rows = await session.stream(stmt)
+            try:
+                async for batch in rows.partitions(batch_size):
+                    for path, size, mtime in batch:
+                        yield path, size, mtime
+            finally:
+                await rows.close()
+
+    async def iter_by_task(
+        self, task_id: str, *, batch_size: int = 256
+    ) -> AsyncIterator[SyncLinkItem]:
+        """单次查询分批取数。中途失败向上传播，不能当作完整清单。"""
+        session_maker = self._session_maker or get_session_maker()
+        stmt = select(SyncLink).where(
+            SyncLink.account_id == self._account_id(), SyncLink.task_id == task_id,
+        ).execution_options(yield_per=batch_size)
+        async with session_maker() as session:
+            result = await session.stream_scalars(stmt)
+            try:
+                async for row in result:
+                    yield self._to_item(row)
+            finally:
+                await result.close()
+
+    async def list_by_task(self, task_id: str) -> list[SyncLinkItem]:
         try:
-            async with session_maker() as session:
-                stmt = select(SyncLink).where(
-                    SyncLink.account_id == self._account_id(),
-                    SyncLink.task_id == task_id,
-                )
-                result = await session.execute(stmt)
-                return [self._to_item(row) for row in result.scalars().all()]
+            return [item async for item in self.iter_by_task(task_id)]
         except SQLAlchemyError:
             logger.exception("同步映射查询失败，已忽略: task_id={}", task_id)
             return []

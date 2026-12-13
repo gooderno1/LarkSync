@@ -82,15 +82,19 @@ def _run_backend() -> None:
     """在打包环境中直接启动后端（替代 `python -m uvicorn`）。"""
     from apps.tray.config import BACKEND_DIR, BACKEND_HOST, BACKEND_PORT
 
-    _validate_backend_runtime()
-
     os.chdir(str(BACKEND_DIR))
     backend_path = str(BACKEND_DIR)
     if backend_path not in sys.path:
         sys.path.insert(0, backend_path)
 
+    _validate_backend_runtime()
     from src.main import app
     import uvicorn
+
+    if os.environ.get("LARKSYNC_MANAGED_WORKER"):
+        from src.services.desktop_standby import serve_worker
+        serve_worker(app)
+        return
 
     # Windows GUI 子系统中 sys.stdout/sys.stderr 为 None；Uvicorn 默认日志格式器
     # 会调用 isatty() 并在监听端口前退出。应用自身使用 Loguru 记录运行日志。
@@ -195,4 +199,6 @@ if __name__ == "__main__":
         raise SystemExit(entrypoint())
     except Exception as exc:
         _write_bootstrap_error(exc)
+        if os.environ.get('LARKSYNC_MANAGED_WORKER') or '--standby-smoke' in sys.argv:
+            raise SystemExit(1) from exc
         raise

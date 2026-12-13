@@ -35,6 +35,7 @@ class SyncLogMaintenanceService:
         self._config_manager = config_manager or ConfigManager.get()
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self.busy = False
         self._backfill_batch_size = 200
         self._catchup_interval_seconds = 5.0
         self._idle_interval_seconds = 30.0
@@ -123,6 +124,7 @@ class SyncLogMaintenanceService:
         while not self._stop_event.is_set():
             tick: SyncLogMaintenanceTick | None = None
             try:
+                self.busy = True
                 tick = await self.run_once()
             except asyncio.CancelledError:
                 raise
@@ -142,6 +144,7 @@ class SyncLogMaintenanceService:
                     tick.pruned_db_events,
                     tick.pruned_jsonl_events,
                 )
+            self.busy = bool(tick and not tick.backfill.completed)
             delay = self._catchup_interval_seconds
             if tick and tick.backfill.completed:
                 delay = self._idle_interval_seconds

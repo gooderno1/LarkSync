@@ -36,7 +36,10 @@ class UpdateScheduler:
                 await self._auto_download_if_needed(status)
             except Exception as exc:
                 logger.debug("更新检查任务异常: {}", exc)
-            await asyncio.sleep(60)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                pass
 
     async def _auto_download_if_needed(self, status: UpdateStatus) -> None:
         if not self._update_service.auto_update_enabled():

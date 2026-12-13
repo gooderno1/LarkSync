@@ -61,15 +61,25 @@ class FeishuClient:
         rate_limiter: AsyncTokenBucket | None = None,
     ) -> None:
         self._auth_service = auth_service or AuthService()
-        self._client = httpx.AsyncClient(timeout=30.0)
+        self._client: httpx.AsyncClient | None = None
+        self._client_lock = asyncio.Lock()
         self._max_retries = max_retries
         self._backoff_base = backoff_base
         self._backoff_factor = backoff_factor
         self._config = config or ConfigManager.get().config
         self._rate_limiter = rate_limiter
 
+    async def _get_client(self) -> httpx.AsyncClient:
+        # Windows 上加载证书库可能较慢。按服务惰性初始化，不占用调度事件循环。
+        if self._client is None:
+            async with self._client_lock:
+                if self._client is None:
+                    self._client = await asyncio.to_thread(httpx.AsyncClient, timeout=30.0)
+        return self._client
+
     async def request(self, method: str, url: str, **kwargs):
         self._enforce_cloud_policy(method, url)
+        client = await self._get_client()
         limiter = self._rate_limiter or get_global_rate_limiter(
             self._config.feishu_rate_per_second,
             self._config.feishu_rate_burst,
@@ -78,7 +88,7 @@ class FeishuClient:
         token = await self._auth_service.get_valid_access_token()
         headers = kwargs.pop("headers", {})
         headers["Authorization"] = f"Bearer {token}"
-        response = await self._client.request(method, url, headers=headers, **kwargs)
+        response = await client.request(method, url, headers=headers, **kwargs)
         observe_activity()
         self._write_audit_record(method, url, response)
         return response
@@ -89,16 +99,17 @@ class FeishuClient:
         if method.strip().upper() not in SAFE_HTTP_METHODS:
             raise ValueError("流式读取仅支持只读 HTTP 方法")
         self._enforce_cloud_policy(method, url)
+        client = await self._get_client()
         limiter = self._rate_limiter or get_global_rate_limiter(
             self._config.feishu_rate_per_second, self._config.feishu_rate_burst,
         )
         for attempt in range(max(1, self._max_retries)):
             await limiter.acquire()
             token = await self._auth_service.get_valid_access_token()
-            request = self._client.build_request(
+            request = client.build_request(
                 method, url, headers={"Authorization": f"Bearer {token}"},
             )
-            response = await self._client.send(request, stream=True)
+            response = await client.send(request, stream=True)
             observe_activity()
             try:
                 self._write_audit_record(method, url, response)
@@ -186,7 +197,9 @@ class FeishuClient:
         return response
 
     async def close(self) -> None:
-        await self._client.aclose()
+        async with self._client_lock:
+            if self._client is not None:
+                await self._client.aclose()
 
     async def _sleep_backoff(self, attempt: int, response: httpx.Response) -> None:
         reason = "retry"

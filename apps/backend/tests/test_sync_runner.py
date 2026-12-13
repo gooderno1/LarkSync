@@ -32,7 +32,7 @@ class FakeDriveService:
         self._tree = tree
         self.calls: list[tuple[str, str | None]] = []
 
-    async def scan_folder(self, folder_token: str, name: str | None = None, *, skip_folder=None) -> DriveNode:
+    async def scan_folder(self, folder_token: str, name: str | None = None, *, skip_folder=None, on_file=None) -> DriveNode:
         self.calls.append((folder_token, name))
         return self._tree
 
@@ -2499,7 +2499,7 @@ def test_should_ignore_path_allows_hidden_and_pycache_paths_when_disabled(
 async def test_run_scheduled_upload_waits_until_file_is_quiet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runner = SyncTaskRunner()
+    runner = SyncTaskRunner(link_service=FakeLinkService())
     task = SyncTaskItem(
         id="task-quiet",
         name="静默窗口测试",
@@ -2553,7 +2553,7 @@ async def test_run_scheduled_upload_clears_current_run_id_after_finish(
             return None
 
     store = SyncEventStore(tmp_path / "events.jsonl")
-    runner = SyncTaskRunner(event_store=store, run_service=_NoopRunService())
+    runner = SyncTaskRunner(event_store=store, run_service=_NoopRunService(), link_service=FakeLinkService())
     task = SyncTaskItem(
         id="task-run-clear",
         name="运行收尾测试",

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 from pathlib import Path
 
 from src.services.feishu_client import FeishuClient
@@ -66,6 +68,28 @@ class FileDownloader:
         target_dir: Path,
         mtime: float,
     ) -> Path:
+        stream = getattr(self._client, "stream", None)
+        if callable(stream):
+            target = target_dir / sanitize_filename(file_name)
+            async with stream("GET", url) as response:
+                if response.status_code != 200:
+                    raise RuntimeError(f"文件下载失败: HTTP {response.status_code}")
+                target_dir.mkdir(parents=True, exist_ok=True)
+                fd, name = tempfile.mkstemp(dir=target_dir, prefix=".larksync-", suffix=".part")
+                temp = Path(name)
+                try:
+                    with os.fdopen(fd, "wb") as output:
+                        async for chunk in response.aiter_bytes(chunk_size=128 * 1024):
+                            output.write(chunk)
+                        if (response.headers.get("content-length") and not response.headers.get("content-encoding")
+                                and output.tell() != int(response.headers["content-length"])):
+                            raise OSError("文件下载不完整")
+                    os.utime(temp, (mtime, mtime))
+                    FileWriter._run_with_retry(target, lambda: os.replace(temp, target))
+                    return target
+                finally:
+                    temp.unlink(missing_ok=True)
+        # 兼容只提供 request 的旧客户端。
         response = await self._client.request("GET", url)
         if response.status_code >= 400:
             raise RuntimeError(f"文件下载失败: HTTP {response.status_code}")

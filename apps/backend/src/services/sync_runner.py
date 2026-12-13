@@ -10,7 +10,10 @@ import uuid
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Literal
+from typing import TYPE_CHECKING, Iterable, Literal
+
+if TYPE_CHECKING:
+    from src.services.desktop_standby import DesktopStandby, TrayWatch
 from urllib.parse import parse_qs, unquote, urlparse
 
 from loguru import logger
@@ -47,7 +50,8 @@ from src.services.sync_download_orchestration_service import (
     DownloadRuntimeServices,
     SyncDownloadOrchestrationService,
 )
-from src.services.sync_link_service import SyncLinkItem, SyncLinkService
+from src.services.sync_link_service import SyncLinkItem, SyncLinkService, stream_local_signatures
+from src.services.download_manifest import MIRROR_FOLDER_NAME as _CLOUD_MD_MIRROR_FOLDER_NAME
 from src.services.sync_path_upload_service import SyncPathUploadService
 from src.services.sync_path_policy import iter_sync_local_files, should_ignore_sync_path
 from src.services.sync_cloud_folder_service import SyncCloudFolderService
@@ -85,7 +89,6 @@ _LEGACY_DOCX_PLACEHOLDER_MARKERS = (
     "内嵌表格（sheet_token:",
 )
 _LEGACY_DOCX_SCAN_BYTES = 262_144
-_CLOUD_MD_MIRROR_FOLDER_NAME = "_LarkSync_MD_Mirror"
 _CLOUD_MD_MIRROR_CACHE_PREFIX = "__md_mirror__"
 _LOCAL_TRASH_DIR_NAME = ".larksync_trash"
 _MD_SYNC_MODE_ENHANCED = "enhanced"
@@ -160,7 +163,8 @@ class SyncTaskRunner:
         self._export_poll_interval = max(0.0, export_poll_interval)
         self._statuses: dict[str, SyncTaskStatus] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        self._watchers: dict[str, WatcherService] = {}
+        self.desktop_standby: DesktopStandby | None = None
+        self._watchers: dict[str, WatcherService | TrayWatch] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._uploading_paths: set[str] = set()
         self._doc_locks: dict[str, asyncio.Lock] = {}
@@ -356,10 +360,13 @@ class SyncTaskRunner:
         self._stop_watcher(task_id)
 
     async def close(self) -> None:
-        for task in self._tasks.values():
+        # 任务收尾会从 _tasks 注销自身。固定快照，并禁止退出过程中重启任务。
+        self._pending_restarts.clear()
+        jobs = tuple(self._tasks.values())
+        for task in jobs:
             if task and not task.done():
                 task.cancel()
-        for task in self._tasks.values():
+        for task in jobs:
             if task and not task.done():
                 with suppress(asyncio.CancelledError):
                     await task
@@ -571,6 +578,8 @@ class SyncTaskRunner:
             reset_cloud_root_scope(cloud_scope)
 
     async def run_scheduled_upload(self, task: SyncTaskItem) -> None:
+        if self.desktop_standby is not None:
+            await self.desktop_standby.drain()
         if task.id in self._running_tasks:
             return
         had_status = task.id in self._statuses
@@ -597,8 +606,8 @@ class SyncTaskRunner:
             return
         # 首次调度时，全量扫描本地目录，将没有 SyncLink 的文件加入待上传队列
         if task.id not in self._initial_upload_scanned:
-            self._initial_upload_scanned.add(task.id)
             await self._scan_for_unlinked_files(task)
+            self._initial_upload_scanned.add(task.id)
 
         pending = self._pending_uploads.get(task.id) or {}
         has_pending_tombstone = await self._has_pending_tombstones(task.id)
@@ -614,10 +623,13 @@ class SyncTaskRunner:
                 if (now - changed_at) >= self._upload_quiet_window_seconds
             ]
             ready_paths = [Path(path) for path in sorted(ready_keys)]
-            for path in ready_keys:
-                pending.pop(path, None)
-        if ready_paths:
+            # 映射读取中断时保留事件。检查期间收到的新改动仍按自己的静默期处理。
+            original_times = {path: pending[path] for path in ready_keys}
             ready_paths = await self._filter_unchanged_ready_paths(task, ready_paths)
+            for path, timestamp in original_times.items():
+                if pending.get(path) == timestamp:
+                    pending.pop(path)
+            ready_paths = [path for path in ready_paths if str(path) not in pending]
         # A manual/download run may have claimed this task while signatures were read.
         if task.id in self._running_tasks:
             pending = self._pending_uploads.setdefault(task.id, {})
@@ -1680,10 +1692,12 @@ class SyncTaskRunner:
     ) -> list[Path]:
         if not paths:
             return []
-        links = await self._link_service.list_by_task(task.id)
-        link_by_path = {
-            self._normalize_local_path_key(link.local_path): link for link in links
-        }
+        wanted = {self._normalize_local_path_key(path) for path in paths}
+        signatures = {}
+        async for local_path, size, mtime in stream_local_signatures(self._link_service, task.id):
+            key = self._normalize_local_path_key(local_path)
+            if key in wanted:
+                signatures[key] = (size, mtime)
         changed: list[Path] = []
         filtered_count = 0
         eligible = [path for path in paths if not self._should_ignore_path(task, path)
@@ -1691,8 +1705,8 @@ class SyncTaskRunner:
         begin_phase("checking", direction="upload", total=len(eligible))
         for path in eligible:
             with runtime_item(str(path)):
-                link = link_by_path.get(self._normalize_local_path_key(path))
-                if link is None or link.local_size is None or link.local_mtime is None:
+                size, mtime = signatures.get(self._normalize_local_path_key(path), (None, None))
+                if size is None or mtime is None:
                     changed.append(path)
                     continue
                 try:
@@ -1702,8 +1716,8 @@ class SyncTaskRunner:
                     continue
                 if (
                     path.is_file()
-                    and stat.st_size == link.local_size
-                    and abs(stat.st_mtime - link.local_mtime) <= 0.001
+                    and stat.st_size == size
+                    and abs(stat.st_mtime - mtime) <= 0.001
                 ):
                     filtered_count += 1
                     continue
@@ -2118,9 +2132,9 @@ class SyncTaskRunner:
         if not root.exists():
             return 0
 
-        links = await self._link_service.list_by_task(task.id)
         linked_paths = {
-            os.path.normcase(os.path.normpath(link.local_path)) for link in links
+            os.path.normcase(os.path.normpath(path))
+            async for path, _, _ in stream_local_signatures(self._link_service, task.id)
         }
 
         def _collect_candidates() -> list[Path]:
@@ -2223,6 +2237,14 @@ class SyncTaskRunner:
             return
         if self._config_manager.config.effective_disable_watcher:
             logger.debug("运行配置已禁用目录监听: task_id={}", task.id)
+            return
+        if self.desktop_standby is not None:
+            current = self._watchers.get(task.id)
+            key = (task.account_id, task.id, task.local_path)
+            if getattr(current, "key", None) != key:
+                if current:
+                    self._stop_watcher(task.id)
+                self._watchers[task.id] = self.desktop_standby.watcher(task)
             return
         if task.id in self._watchers:
             return

@@ -360,3 +360,14 @@ def test_build_notes_collects_devlog_sections_from_release_changelog_range(tmp_p
     assert "变更区间：v0.6.20 -> v0.7.0" in markdown
     assert "#### v0.6.21-dev.1" in markdown
     assert "- 日志中心事件时间线可按上传、下载、删除分别查看" in markdown
+
+
+
+def test_stable_version_notes_do_not_need_a_dev_entry(tmp_path: Path):
+    log = tmp_path / "CHANGELOG.md"
+    log.write_text("[2026-12-14] v1.2.0 feat: 后台待机\n[2026-12-02] v1.1.2 release: 旧版\n", encoding="utf8")
+    details = tmp_path / "DEVELOPMENT_LOG.md"
+    details.write_text("## v1.2.0（2026-12-14）\n- 当前结果：\n  - 文件事件由托盘持续监听。\n", encoding="utf8")
+    notes = release_notes.build_notes(log, "v1.2.0", development_log_path=details)
+    assert "文件事件由托盘持续监听。" in notes
+    assert "v1.1.2 -> v1.2.0" in notes

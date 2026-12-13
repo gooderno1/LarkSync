@@ -18,6 +18,9 @@ class BrokenSession:
     async def get(self, *args, **kwargs):
         raise self._error
 
+    async def stream_scalars(self, *args, **kwargs):
+        raise self._error
+
     async def execute(self, *args, **kwargs):
         raise self._error
 
