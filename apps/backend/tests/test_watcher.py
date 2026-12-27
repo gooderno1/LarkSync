@@ -85,3 +85,46 @@ def test_mutating_file_events_are_emitted(event_type: str) -> None:
 
     assert len(events) == 1
     assert events[0].event_type == event_type
+
+def test_windows_read_for_hash_does_not_requeue_but_same_size_write_does(tmp_path) -> None:
+    import os
+    import threading
+    from pathlib import Path
+
+    if os.name != "nt":
+        pytest.skip("Windows ReadDirectoryChangesW")
+    from watchdog.observers import winapi
+
+    from src.core.file_watch import WatcherService
+    from src.services.transfer_guard import fingerprint
+
+    target = tmp_path / "watched.md"
+    target.write_bytes(b"old")
+    os.utime(target, (100, 100))
+    seen = threading.Event()
+    ready = threading.Event()
+
+    def on_change(event):
+        path = Path(event.dest_path or event.src_path)
+        if path == target:
+            seen.set()
+        elif path.name == "ready.txt":
+            ready.set()
+
+    watcher = WatcherService(tmp_path, on_change, debounce_seconds=0)
+    watcher.start()
+    try:
+        for _ in range(20):
+            (tmp_path / "ready.txt").write_bytes(b"ready")
+            if ready.wait(0.1):
+                break
+        assert ready.is_set()
+        digest = fingerprint(target)
+        assert not seen.wait(0.4)
+        assert not (winapi.WATCHDOG_FILE_NOTIFY_FLAGS & winapi.FILE_NOTIFY_CHANGE_LAST_ACCESS)
+        target.write_bytes(b"new")
+        os.utime(target, (100, 100))
+        assert seen.wait(3) and fingerprint(target) != digest
+        assert target.stat().st_mtime == 100
+    finally:
+        watcher.stop()

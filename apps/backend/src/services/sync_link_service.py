@@ -56,13 +56,13 @@ async def stream_task_links(service: SyncLinkService, task_id: str) -> AsyncIter
 
 async def stream_local_signatures(
     service: SyncLinkService, task_id: str,
-) -> AsyncIterator[tuple[str, int | None, float | None]]:
+) -> AsyncIterator[tuple[str, int | None, float | None, str | None]]:
     if hasattr(service, "iter_local_signatures"):
         async for signature in service.iter_local_signatures(task_id):
             yield signature
     else:
         async for link in stream_task_links(service, task_id):
-            yield link.local_path, link.local_size, link.local_mtime
+            yield link.local_path, link.local_size, link.local_mtime, link.local_hash
 
 
 class SyncLinkService:
@@ -248,18 +248,18 @@ class SyncLinkService:
 
     async def iter_local_signatures(
         self, task_id: str, *, batch_size: int = 256,
-    ) -> AsyncIterator[tuple[str, int | None, float | None]]:
-        """上传预检只使用这三列，保留原有路径规范化和多账号隔离。"""
+    ) -> AsyncIterator[tuple[str, int | None, float | None, str | None]]:
+        """上传预检只使用路径、长度、修改时间和内容摘要，保留原有路径规范化和多账号隔离。"""
         session_maker = self._session_maker or get_session_maker()
-        stmt = select(SyncLink.local_path, SyncLink.local_size, SyncLink.local_mtime).where(
+        stmt = select(SyncLink.local_path, SyncLink.local_size, SyncLink.local_mtime, SyncLink.local_hash).where(
             SyncLink.account_id == self._account_id(), SyncLink.task_id == task_id,
         ).execution_options(yield_per=batch_size)
         async with session_maker() as session:
             rows = await session.stream(stmt)
             try:
                 async for batch in rows.partitions(batch_size):
-                    for path, size, mtime in batch:
-                        yield path, size, mtime
+                    for path, size, mtime, digest in batch:
+                        yield path, size, mtime, digest
             finally:
                 await rows.close()
 

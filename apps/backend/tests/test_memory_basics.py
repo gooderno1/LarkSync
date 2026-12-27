@@ -53,6 +53,6 @@ async def test_batched_links_preserve_fields_and_account(tmp_path):
                        and i.local_hash == str(i.local_size) for i in items)
             assert items == await service.list_by_task("task")
             signatures = [row async for row in service.iter_local_signatures("task", batch_size=2)]
-            assert signatures == [(i.local_path, i.local_size, i.local_mtime) for i in items]
+            assert signatures == [(i.local_path, i.local_size, i.local_mtime, i.local_hash) for i in items]
     finally:
         await engine.dispose()

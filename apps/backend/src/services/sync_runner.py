@@ -48,7 +48,7 @@ from src.services.sync_download_orchestration_service import (
     DownloadRuntimeServices,
     SyncDownloadOrchestrationService,
 )
-from src.services.sync_link_service import SyncLinkItem, SyncLinkService, stream_task_links
+from src.services.sync_link_service import SyncLinkItem, SyncLinkService, stream_local_signatures
 from src.services.download_manifest import MIRROR_FOLDER_NAME as _CLOUD_MD_MIRROR_FOLDER_NAME
 from src.services.sync_path_upload_service import SyncPathUploadService
 from src.services.sync_path_policy import iter_sync_local_files, should_ignore_sync_path
@@ -643,7 +643,11 @@ class SyncTaskRunner:
         # 双向任务启动时通常会先执行下行；此时不要再并发扫描同一目录。
         if task.id in self._running_tasks:
             return
-        # 首次调度时，全量扫描本地目录，将没有 SyncLink 的文件加入待上传队列
+        # 离线目录没有提供任何缺失证据。下次恢复后需重新扫描离线编辑。
+        if not Path(task.local_path).is_dir():
+            self._initial_upload_scanned.discard(task.id)
+            return
+        # 首次调度时，将未绑定或已变更的文件加入待上传队列
         if task.id not in self._initial_upload_scanned:
             await self._scan_for_unlinked_files(task)
             self._initial_upload_scanned.add(task.id)
@@ -1720,10 +1724,10 @@ class SyncTaskRunner:
             return []
         wanted = {self._normalize_local_path_key(path) for path in paths}
         signatures = {}
-        async for link in stream_task_links(self._link_service, task.id):
-            key = self._normalize_local_path_key(link.local_path)
+        async for local_path, size, mtime, digest in stream_local_signatures(self._link_service, task.id):
+            key = self._normalize_local_path_key(local_path)
             if key in wanted:
-                signatures[key] = (link.local_size, link.local_mtime, link.local_hash)
+                signatures[key] = (size, mtime, digest)
         changed: list[Path] = []
         filtered_count = 0
         eligible = [path for path in paths if not self._should_ignore_path(task, path)
@@ -2045,12 +2049,12 @@ class SyncTaskRunner:
         - watcher 遗漏的文件事件
         """
         root = Path(task.local_path)
-        if not root.exists():
-            return 0
+        if not root.is_dir():
+            raise FileNotFoundError("同步目录暂不可用")
 
         linked_paths = {
-            os.path.normcase(os.path.normpath(link.local_path)): link.local_hash
-            async for link in stream_task_links(self._link_service, task.id)
+            self._normalize_local_path_key(local_path): digest
+            async for local_path, _, _, digest in stream_local_signatures(self._link_service, task.id)
         }
 
         def _collect_candidates() -> list[Path]:
@@ -2075,8 +2079,11 @@ class SyncTaskRunner:
 
         # 大目录遍历是阻塞 I/O，放到工作线程避免拖住 API 和桌面窗口渲染。
         candidates = await asyncio.to_thread(_collect_candidates)
+        if not root.is_dir():
+            raise FileNotFoundError("扫描期间同步目录已离线")
         for path in candidates:
-            self.queue_local_change(task.id, path, changed_at=0.0)
+            # 冷启动扫描和托盘事件可能交错，已重放的编辑保留原静默期。
+            self._pending_uploads.setdefault(task.id, {}).setdefault(str(path), 0.0)
         queued = len(candidates)
         if queued:
             logger.info(
@@ -2187,7 +2194,7 @@ class SyncTaskRunner:
                 self._handle_local_event_in_account(self._task_meta.get(task.id, task), event), loop
             )
 
-        watcher = WatcherService(Path(task.local_path), on_event=_on_event)
+        watcher = WatcherService(Path(task.local_path), on_event=_on_event, recheck_writes=True)
         watcher.start()
         self._watchers[task.id] = watcher
 
@@ -2245,6 +2252,15 @@ class SyncTaskRunner:
         if not task_supports_direction(task, "upload"):
             return
         path = Path(event.dest_path or event.src_path)
+        root = Path(task.local_path)
+        # 根目录可能在两次调度之间离线又恢复。消费消息时即使目录已重建，
+        # 也要撤销旧扫描结论，避免将离线变化当成删除或跳过上传。
+        if not root.is_dir() or (
+            event.event_type in {"created", "deleted", "moved"}
+            and (path == root or Path(event.src_path) == root)
+        ):
+            self._initial_upload_scanned.discard(task.id)
+            return
         status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
         if event.event_type == "moved" and event.dest_path:
             source_path = Path(event.src_path)
@@ -2275,8 +2291,17 @@ class SyncTaskRunner:
         if self._should_ignore_path(task, path):
             return
         if event.event_type == "deleted":
-            # Editors and ReplaceFile can transiently remove a path. A concurrent
-            # command owns the mapping. Reconcile actual absences on the next run.
+            # 原子替换可能只留下删除通知。按当前文件状态重查，不能用旧事件删云端。
+            if path.is_file():
+                if not path.is_symlink() and path_supports_direction(task, path, "upload"):
+                    self.queue_local_change(task.id, path, changed_at=event.timestamp)
+                return
+            if not root.is_dir():
+                self._initial_upload_scanned.discard(task.id)
+                return
+            if path.exists():
+                return
+            # A concurrent command owns the mapping. Reconcile actual absences on the next run.
             if task.id in self._running_tasks or task.id in self._editing_tasks:
                 self._recheck_deletes.add(task.id)
                 return

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ class FileChangeEvent:
 class DebounceFilter:
     def __init__(self, window_seconds: float = 2.0) -> None:
         self._window = window_seconds
-        self._last_seen: dict[str, float] = {}
+        self._last_seen: dict[str, tuple[float, str]] = {}
         self._guard = threading.RLock()
         self._next_cleanup = 0.0
 
@@ -35,18 +36,20 @@ class DebounceFilter:
     def _prune(self, now: float) -> None:
         # 只清理已过期项，突发时不能驱逐仍受保护的路径。
         if now >= self._next_cleanup:
-            self._last_seen = {p: t for p, t in self._last_seen.items() if now - t < self._window}
+            self._last_seen = {p: t for p, t in self._last_seen.items() if now - t[0] < self._window}
             self._next_cleanup = now + max(1.0, self._window)
 
-    def should_emit(self, path: str, now: float | None = None) -> bool:
+    def should_emit(self, path: str, now: float | None = None, *, kind: str = "") -> bool:
         now = now if now is not None else time.time()
         with self._guard:
             self._prune(now)
             last = self._last_seen.get(path)
-            self._last_seen[path] = now
-        if last is None:
+            # Windows 原子保存可能依次发出 deleted、moved。不同类型必须分别送达。
+            # 只有已送达的事件才能开始下一窗口，避免连续编辑永久延长抑制期。
+            if last is not None and last[1] == kind and 0 <= now - last[0] < self._window:
+                return False
+            self._last_seen[path] = (now, kind)
             return True
-        return (now - last) >= self._window
 
 
 class IgnoreRegistry:
@@ -75,14 +78,28 @@ class IgnoreRegistry:
             return self._entries.get(path, float("-inf")) >= now
 
 
+def recheck_muted_file(event: FileChangeEvent) -> bool:
+    """写回静默期内用户也可以保存。对仍在的文件交给同步引擎核对内容。"""
+    if event.is_directory:
+        return False
+    source = Path(event.src_path)
+    if any(part.startswith((".larksync-stage-", ".larksync-recovery-")) for part in source.parts):
+        return False
+    target = Path(event.dest_path or event.src_path)
+    return target.is_file() and not target.is_symlink()
+
+
 class FileEventHandler(FileSystemEventHandler):
     def __init__(
         self,
         on_event: Callable[[FileChangeEvent], None],
         debounce: DebounceFilter,
         ignore: IgnoreRegistry,
+        *,
+        recheck_writes: bool = False,
     ) -> None:
         super().__init__()
+        self._recheck_writes = recheck_writes
         self._on_event = on_event
         self._debounce = debounce
         self._ignore = ignore
@@ -101,14 +118,6 @@ class FileEventHandler(FileSystemEventHandler):
         primary_path = dest_path_str or src_path
         if not primary_path:
             return
-        if (
-            (src_path and self._ignore.is_ignored(src_path))
-            or (dest_path_str and self._ignore.is_ignored(dest_path_str))
-            or self._ignore.is_ignored(primary_path)
-        ):
-            return
-        if not self._debounce.should_emit(primary_path):
-            return
         payload = FileChangeEvent(
             event_type=event_type,
             src_path=src_path,
@@ -116,7 +125,11 @@ class FileEventHandler(FileSystemEventHandler):
             timestamp=time.time(),
             is_directory=is_directory,
         )
-        self._on_event(payload)
+        muted = self._ignore.is_ignored(primary_path) or (src_path and self._ignore.is_ignored(src_path))
+        if muted and not (self._recheck_writes and recheck_muted_file(payload)):
+            return
+        if self._debounce.should_emit(primary_path, now=payload.timestamp, kind=event_type):
+            self._on_event(payload)
 
 
 class WatcherService:
@@ -126,11 +139,19 @@ class WatcherService:
         on_event: Callable[[FileChangeEvent], None],
         debounce_seconds: float = 2.0,
         ignore_seconds: float = 5.0,
+        *,
+        recheck_writes: bool = False,
     ) -> None:
         self._root_path = root_path
         self._debounce = DebounceFilter(window_seconds=debounce_seconds)
         self._ignore = IgnoreRegistry(ttl_seconds=ignore_seconds)
-        self._handler = FileEventHandler(on_event, self._debounce, self._ignore)
+        self._handler = FileEventHandler(on_event, self._debounce, self._ignore, recheck_writes=recheck_writes)
+        if sys.platform == "win32":
+            # Watchdog 的 Windows 监听标志按进程共享。只读哈希校验可能更新
+            # NTFS 访问时间。保留写入、大小、属性、创建及改名等通知。
+            from watchdog.observers import winapi
+
+            winapi.WATCHDOG_FILE_NOTIFY_FLAGS &= ~winapi.FILE_NOTIFY_CHANGE_LAST_ACCESS
         self._observer = Observer()
 
     @property

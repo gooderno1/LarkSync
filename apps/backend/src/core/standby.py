@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from src.core.file_watch import FileChangeEvent
+from src.core.file_watch import FileChangeEvent, recheck_muted_file
 
 WatchKey = tuple[str, str, str]  # account_id, task_id, local_path
 PREWARM_SECONDS = 8.0
@@ -80,7 +80,7 @@ class EventJournal:
                 if path and self.db.execute(
                     "SELECT 1 FROM muted WHERE scope=? AND path=? AND until>=?",
                     (scope, os.path.normcase(path), event.timestamp),
-                ).fetchone():
+                ).fetchone() and not recheck_muted_file(event):
                     return False
             self.db.execute("INSERT INTO events(scope,payload) VALUES(?,?)",
                             (scope, json.dumps(vars(event))))

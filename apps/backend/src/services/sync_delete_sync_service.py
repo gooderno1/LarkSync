@@ -431,6 +431,17 @@ class SyncDeleteSyncService:
                                 continue
                             from src.services.file_workspace import confirmed_member
                             await confirmed_member(task,binding,drive_service)
+                            # 列目录和网络重试可能跨过一次完整的原子保存。不可读不能等同缺失。
+                            try:
+                                local_path.lstat()
+                            except FileNotFoundError:
+                                if not Path(task.local_path).is_dir():
+                                    raise OSError("本地根目录不可用，暂缓云端删除") from None
+                            else:
+                                await self._tombstone_service.mark_status(
+                                    tombstone.id, status="cancelled", reason="核对期间本地文件已恢复",
+                                )
+                                continue
                             try:
                                 await delete_file(tombstone.cloud_token, tombstone.cloud_type)
                             except Exception as exc:
