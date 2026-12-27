@@ -101,21 +101,13 @@ class SyncDownloadSupportService:
             )
             if persisted.placeholder_refresh_revision != expected_refresh_revision:
                 return False
-        if persisted.cloud_mtime is not None and persisted.cloud_mtime >= (cloud_mtime - 1.0):
-            if persisted.local_hash:
-                signature = self._get_local_signature(local_path)
-                if not signature:
-                    return False
-                return signature[0] == persisted.local_hash
-            return True
-        if persisted.updated_at >= (cloud_mtime - 1.0):
-            if persisted.local_hash:
-                signature = self._get_local_signature(local_path)
-                if not signature:
-                    return False
-                return signature[0] == persisted.local_hash
-            return True
-        return False
+        baseline = persisted.cloud_mtime if persisted.cloud_mtime is not None else persisted.updated_at
+        if baseline < cloud_mtime or cloud_mtime <= 0:
+            return False
+        if persisted.local_hash:
+            signature = self._get_local_signature(local_path)
+            return bool(signature and signature[0] == persisted.local_hash)
+        return True
 
     def build_download_candidate(
         self,

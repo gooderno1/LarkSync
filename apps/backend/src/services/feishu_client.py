@@ -173,6 +173,15 @@ class FeishuClient:
         max_retries = max(1, kwargs.pop("max_retries", self._max_retries))
         for attempt in range(max_retries):
             response = await self.request(method, url, **kwargs)
+            # A gateway error may arrive after Drive has committed the bytes.
+            # Only an explicit throttle is safe to replay for non-idempotent writes.
+            ambiguous_write = method.upper() == "POST" and urlparse(url).path.endswith(
+                ("/upload_all", "/upload_finish", "/import_tasks", "/create_folder")
+            )
+            if method.upper() in {"POST", "PATCH", "DELETE"} and "/docx/v1/" in urlparse(url).path:
+                ambiguous_write = not (kwargs.get("params") or {}).get("client_token")
+            if ambiguous_write and response.status_code >= 500:
+                return response
             should_retry = response.status_code in RETRYABLE_STATUS_CODES
             if response.status_code == 429:
                 should_retry = True

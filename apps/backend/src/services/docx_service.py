@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from collections import Counter
+
+from src.services.docx_revision import active_write
+
 import base64
 import binascii
 import hashlib
@@ -251,6 +255,12 @@ class DocxService:
         processed_markdown, file_placeholders, file_paths = self._build_file_placeholders(
             processed_markdown, base_path
         )
+        operation = active_write()
+        if operation and operation.task is not None:
+            from src.services.sync_path_mode import allows_resource_upload
+            for attachment in (*image_paths.values(), *file_paths.values()):
+                if not allows_resource_upload(attachment, operation.task):
+                    raise DocxServiceError("文档引用了任务范围外或禁止上传的本地资源，已停止转换")
         logger.debug(
             "解析 Markdown 资源: document_id={} image_placeholders={} file_placeholders={}",
             document_id,
@@ -271,6 +281,13 @@ class DocxService:
             file_placeholders=file_placeholders,
             file_paths=file_paths,
         )
+        if operation is not None:
+            for expected, actual in ((image_paths, convert.image_paths), (file_paths, convert.file_paths)):
+                occurrences = Counter()
+                for marker, source in expected.items():
+                    occurrences[source] += processed_markdown.count(marker)
+                if occurrences != Counter(actual.values()):
+                    raise DocxServiceError("文档转换丢失图片或附件占位符，停止写入")
         return _patch_table_properties(convert, processed_markdown)
 
     async def list_blocks(
@@ -297,7 +314,7 @@ class DocxService:
                 break
             page_token = data.get("page_token")
             if not page_token:
-                break
+                raise DocxServiceError("文档分页回执缺失，拒绝使用不完整的块列表")
         return items
 
     async def delete_children(
@@ -594,7 +611,26 @@ class DocxService:
                 return item
         return next(iter(items), None)
 
+    async def read_revision(self, document_id: str) -> int:
+        payload = await self._request_json(
+            "GET", f"{self._base_url}/open-apis/docx/v1/documents/{document_id}",
+        )
+        document = (payload.get("data") or {}).get("document") or {}
+        revision = document.get("revision_id")
+        if document.get("document_id") != document_id or type(revision) is not int or revision < 1:
+            raise DocxServiceError("无法确认云文档身份与版本")
+        return revision
+
     async def _request_json(self, method: str, url: str, **kwargs) -> dict[str, Any]:
+        session = active_write()
+        mutation = (
+            session is not None and session.service is self and session.revision is not None
+            and method in {"POST", "PATCH", "DELETE", "PUT"}
+            and f"/documents/{session.document}/blocks/" in url
+        )
+        if mutation:
+            await session.verify()
+            kwargs["params"] = {**kwargs.get("params", {}), "document_revision_id": session.revision}
         response = await self._client.request_with_retry(method, url, **kwargs)
         try:
             response.raise_for_status()
@@ -621,6 +657,8 @@ class DocxService:
             raise DocxServiceError(payload.get("msg", "飞书 API 返回错误"))
         if not isinstance(payload, dict):
             raise DocxServiceError("飞书 API 响应格式错误")
+        if mutation:
+            session.advance(payload)
         return payload
 
     async def _replace_image_block(

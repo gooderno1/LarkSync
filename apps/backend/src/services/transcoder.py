@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
+from uuid import uuid4
+
+from src.services.transfer_guard import fingerprint, install_download, stage_download
 
 from loguru import logger
 
@@ -39,6 +44,23 @@ from src.services.path_sanitizer import sanitize_filename
 from src.services.sheet_service import SheetService
 from src.services.transcoder_sheet_helper import TranscoderSheetHelper
 from src.services.account_runtime import current_open_base_url
+
+
+@dataclass(frozen=True)
+class _Resource:
+    token: str
+    path: Path
+    relative: Path
+    marker: str = field(default_factory=lambda: uuid4().hex)
+
+
+def _md_path(path: Path) -> str:
+    return (path.as_posix().replace("%", "%25").replace(" ", "%20")
+            .replace("(", "%28").replace(")", "%29").replace("#", "%23").replace("?", "%3F"))
+
+
+def _label(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
 
 
 def _default_assets_root() -> Path:
@@ -103,11 +125,14 @@ class DocxTranscoder:
         resolved_link_map = link_map or {}
         link_rewriter = self._build_link_rewriter(resolved_base, resolved_link_map)
 
+        known = {block.get("block_id") for block in blocks}
+        if any(child not in known for block in blocks for child in block.get("children") or []):
+            raise RuntimeError("云文档缺少引用的子块，拒绝保存不完整的正文")
         parser = DocxParser(blocks, link_rewriter=link_rewriter)
         ordered_ids = parser.resolve_order()
         sheet_tables = await self._sheet_helper.prepare_sheet_tables(blocks)
-        images: list[tuple[str, Path]] = []
-        attachments: list[tuple[str, str, Path]] = []
+        images: list[_Resource] = []
+        attachments: list[_Resource] = []
         lines = self._render_block_ids(
             ordered_ids,
             parser,
@@ -121,44 +146,56 @@ class DocxTranscoder:
             sheet_tables=sheet_tables,
         )
 
-        for token, path in images:
-            try:
-                await self._downloader.download(token, path)
-            except Exception:
-                try:
-                    await self._file_downloader.download(
-                        file_token=token,
-                        file_name=path.name,
-                        target_dir=path.parent,
-                        mtime=time.time(),
-                    )
-                except Exception:
-                    continue
+        markdown = "\n".join(lines).strip()
+        for items, is_image in ((images, True), (attachments, False)):
+            for resource in items:
+                if resource.marker not in markdown:
+                    raise RuntimeError("文档附件或图片未生成有效引用")
+                local = await self._save_resource(resource, resolved_base, is_image)
+                markdown = markdown.replace(resource.marker, _md_path(resource.relative.with_name(local.name)))
+        return markdown
 
-        for token, name, target_dir in attachments:
-            try:
+    async def _save_resource(self, resource: _Resource, base: Path | None, is_image: bool) -> Path:
+        target = resource.path
+        if not target.resolve().is_relative_to((base or self._assets_root).resolve()):
+            raise RuntimeError("附件目标在文档目录之外")
+        with stage_download(target) as stage:
+            async def media() -> None:
+                await self._downloader.download(resource.token, stage)
+
+            async def file() -> None:
                 await self._file_downloader.download(
-                    file_token=token,
-                    file_name=name,
-                    target_dir=target_dir,
-                    mtime=time.time(),
+                    file_token=resource.token, file_name=stage.name,
+                    target_dir=stage.parent, mtime=time.time(),
                 )
-            except Exception:
-                try:
-                    output_path = target_dir / name
-                    await self._downloader.download(token, output_path)
-                except Exception:
-                    continue
 
-        return "\n".join(lines).strip()
+            primary, fallback = (media, file) if is_image else (file, media)
+            try:
+                await primary()
+            except Exception:
+                stage.unlink(missing_ok=True)
+                try:
+                    await fallback()
+                except Exception as exc:
+                    raise RuntimeError("文档附件或图片下载失败，未确认正文") from exc
+            digest = fingerprint(stage)
+            if not digest or not stage.stat().st_size:
+                raise RuntimeError("文档附件或图片下载内容为空")
+            current = fingerprint(target)
+            if current and current != digest:
+                target = target.with_name(f"{target.stem[:100]}-{digest[:16]}{target.suffix}")
+                current = fingerprint(target)
+            if current != digest:
+                install_download("asset", target, stage, None, baseline=None)
+            return target
 
     def _render_block_ids(
         self,
         block_ids: list[str],
         parser: DocxParser,
         document_id: str,
-        images: list[tuple[str, Path]],
-        attachments: list[tuple[str, str, Path]],
+        images: list[_Resource],
+        attachments: list[_Resource],
         *,
         base_dir: Path | None,
         link_map: dict[str, Path],
@@ -226,8 +263,8 @@ class DocxTranscoder:
         list_type: int,
         parser: DocxParser,
         document_id: str,
-        images: list[tuple[str, Path]],
-        attachments: list[tuple[str, str, Path]],
+        images: list[_Resource],
+        attachments: list[_Resource],
         *,
         base_dir: Path | None,
         link_map: dict[str, Path],
@@ -295,8 +332,8 @@ class DocxTranscoder:
         block: dict,
         parser: DocxParser,
         document_id: str,
-        images: list[tuple[str, Path]],
-        attachments: list[tuple[str, str, Path]],
+        images: list[_Resource],
+        attachments: list[_Resource],
         *,
         base_dir: Path | None,
         link_map: dict[str, Path],
@@ -426,32 +463,34 @@ class DocxTranscoder:
             image = block.get("image") or {}
             token = image.get("token")
             if not token:
-                return []
+                raise RuntimeError("图片块缺少有效身份")
             filename = f"{token}.png"
             if base_dir:
                 output_path = base_dir / self._assets_relative / document_id / filename
             else:
                 output_path = self._assets_root / document_id / filename
             relative_path = self._assets_relative / document_id / filename
-            images.append((token, output_path))
-            line = f"![]({relative_path.as_posix()})"
+            resource = _Resource(token, output_path, relative_path)
+            images.append(resource)
+            line = f"![]({resource.marker})"
             return [self._line_with_prefix(prefix, line, keep_blank=keep_blank)]
 
         if block_type == BLOCK_TYPE_FILE:
             token, name = self._extract_file_info(block)
             if not token or not name:
-                return []
+                raise RuntimeError("附件块缺少身份或名称")
             safe_name = sanitize_filename(name)
             if base_dir and token in link_map:
                 rel_link = self._relative_link(base_dir, link_map[token])
-                line = f"[{name}]({rel_link})"
+                line = f"[{_label(name)}]({_md_path(Path(rel_link))})"
                 return [self._line_with_prefix(prefix, line, keep_blank=keep_blank)]
             if not base_dir:
                 return [self._line_with_prefix(prefix, name, keep_blank=keep_blank)]
             attachments_dir = base_dir / self._attachments_dir_name
-            attachments.append((token, safe_name, attachments_dir))
             rel = Path(self._attachments_dir_name) / safe_name
-            line = f"[{name}]({rel.as_posix()})"
+            resource = _Resource(token, attachments_dir / safe_name, rel)
+            attachments.append(resource)
+            line = f"[{_label(name)}]({resource.marker})"
             return [self._line_with_prefix(prefix, line, keep_blank=keep_blank)]
 
         if block_type == BLOCK_TYPE_DIVIDER:
@@ -518,8 +557,8 @@ class DocxTranscoder:
         block: dict,
         parser: DocxParser,
         document_id: str,
-        images: list[tuple[str, Path]],
-        attachments: list[tuple[str, str, Path]],
+        images: list[_Resource],
+        attachments: list[_Resource],
         *,
         base_dir: Path | None,
         link_map: dict[str, Path],
@@ -559,8 +598,8 @@ class DocxTranscoder:
         block: dict,
         parser: DocxParser,
         document_id: str,
-        images: list[tuple[str, Path]],
-        attachments: list[tuple[str, str, Path]],
+        images: list[_Resource],
+        attachments: list[_Resource],
         *,
         base_dir: Path | None,
         link_map: dict[str, Path],
@@ -604,8 +643,8 @@ class DocxTranscoder:
         cell_id: str,
         parser: DocxParser,
         document_id: str,
-        images: list[tuple[str, Path]],
-        attachments: list[tuple[str, str, Path]],
+        images: list[_Resource],
+        attachments: list[_Resource],
         *,
         base_dir: Path | None,
         link_map: dict[str, Path],

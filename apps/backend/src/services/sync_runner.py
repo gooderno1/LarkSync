@@ -22,14 +22,12 @@ from src.core.config import ConfigManager, DeletePolicy
 from src.core.account_context import account_scope
 from src.core.error_text import describe_exception
 from src.services.bitable_service import BitableService
-from src.services.docx_service import (
-    DocxService,
-    has_markdown_table_exceeding_create_limit,
-)
+from src.services.docx_service import DocxService
 from src.services.drive_service import DriveFile, DriveNode, DriveService
 from src.services.sheet_service import SheetService
 from src.services.file_downloader import FileDownloader
 from src.services.file_hash import calculate_file_hash
+from src.services.transfer_guard import fingerprint, source_for, upload_snapshot, signature, LocalChangeError, publish_mirror
 from src.services.file_uploader import FileUploader
 from src.services.file_writer import FileWriter
 from src.services.feishu_client import activate_cloud_root_scope, reset_cloud_root_scope
@@ -50,7 +48,7 @@ from src.services.sync_download_orchestration_service import (
     DownloadRuntimeServices,
     SyncDownloadOrchestrationService,
 )
-from src.services.sync_link_service import SyncLinkItem, SyncLinkService, stream_local_signatures
+from src.services.sync_link_service import SyncLinkItem, SyncLinkService, stream_task_links
 from src.services.download_manifest import MIRROR_FOLDER_NAME as _CLOUD_MD_MIRROR_FOLDER_NAME
 from src.services.sync_path_upload_service import SyncPathUploadService
 from src.services.sync_path_policy import iter_sync_local_files, should_ignore_sync_path
@@ -189,18 +187,11 @@ class SyncTaskRunner:
             local_trash_dir_name=_LOCAL_TRASH_DIR_NAME,
         )
         self._markdown_cloud_doc_service = SyncMarkdownCloudDocService(
-            link_service=self._link_service,
-            block_service=self._block_service,
             resolve_cloud_parent=self._resolve_cloud_parent,
             find_existing_doc_by_name=self._find_existing_doc_by_name,
-            wait_for_imported_doc=self._wait_for_imported_doc,
             list_folder_tokens=self._list_folder_tokens,
             list_files_all=self._list_files_all,
-            get_local_signature=self._get_local_signature,
-            calculate_local_resource_signature=self._calculate_local_resource_signature,
-            build_cloud_revision=self._build_cloud_revision,
             parse_mtime=_parse_mtime,
-            release_doc_lock=lambda token: self._doc_locks.pop(token, None),
         )
         self._download_support_service = SyncDownloadSupportService(
             export_extension_map=_EXPORT_EXTENSION_MAP,
@@ -221,6 +212,7 @@ class SyncTaskRunner:
             batch_size=100,
         )
         self._download_orchestration_service = SyncDownloadOrchestrationService(
+            add_conflict=self._conflict_service.add_conflict,
             export_extension_map=_EXPORT_EXTENSION_MAP,
             flatten_folders=_flatten_folders,
             flatten_files=_flatten_files,
@@ -282,16 +274,13 @@ class SyncTaskRunner:
             calculate_local_resource_signature=self._calculate_local_resource_signature,
             is_local_resource_state_synced=self._is_local_resource_state_synced,
             is_markdown_table_render_state_synced=self._is_markdown_table_render_state_synced,
-            should_reimport_markdown_doc=self._should_reimport_markdown_doc,
             bootstrap_block_state=lambda *args, **kwargs: self._bootstrap_block_state(*args, **kwargs),
             apply_block_update=lambda *args, **kwargs: self._apply_block_update(*args, **kwargs),
             rebuild_block_state=lambda *args, **kwargs: self._rebuild_block_state(*args, **kwargs),
-            reimport_cloud_doc_for_markdown=lambda *args, **kwargs: self._reimport_cloud_doc_for_markdown(*args, **kwargs),
             build_cloud_revision=self._build_cloud_revision,
             resolve_cloud_parent=lambda *args, **kwargs: self._resolve_cloud_parent(*args, **kwargs),
             should_sync_md_cloud_mirror=lambda *args, **kwargs: self._should_sync_md_cloud_mirror(*args, **kwargs),
             sync_markdown_mirror_copy=lambda *args, **kwargs: self._sync_markdown_mirror_copy(*args, **kwargs),
-            cleanup_md_mirror_copy=lambda *args, **kwargs: self._cleanup_md_mirror_copy(*args, **kwargs),
             has_local_image_revision=_has_local_image_upload_revision,
             has_markdown_table_render_revision=_has_markdown_table_render_revision,
             record_event=lambda *args, **kwargs: self._record_event(*args, **kwargs),
@@ -1370,7 +1359,7 @@ class SyncTaskRunner:
         *,
         force: bool = False,
     ) -> None:
-        with runtime_operation("updating_document"):
+        with runtime_operation("updating_document"), upload_snapshot(path):
             await self._markdown_upload_service.upload_markdown(
                 task,
                 status,
@@ -1381,6 +1370,18 @@ class SyncTaskRunner:
                 import_task_service,
                 force=force,
             )
+
+            await self._requeue_changed_snapshot(task, path)
+
+    async def _requeue_changed_snapshot(self, task: SyncTaskItem, path: Path) -> None:
+        try:
+            changed = await asyncio.to_thread(fingerprint, path) != await asyncio.to_thread(
+                calculate_file_hash, source_for(path)
+            )
+        except (LocalChangeError, OSError):
+            changed = True
+        if changed:
+            self.queue_local_change(task.id, path)
 
     async def _block_markdown_upload_when_cloud_changed(
         self,
@@ -1395,15 +1396,13 @@ class SyncTaskRunner:
         force: bool = False,
     ) -> bool:
         """双向同步上传前校验云端是否相对本地基线已变化。"""
-        if force:
+        if force and status.trigger_source == "conflict_resolution":
             logger.info(
                 "冲突处理按本地优先强制覆盖云端: task_id={} path={} token={}",
                 task.id,
                 path,
                 link.cloud_token,
             )
-            return False
-        if effective_sync_mode(task, path) != "bidirectional":
             return False
         if link.cloud_type not in {"docx", "doc"}:
             return False
@@ -1416,6 +1415,10 @@ class SyncTaskRunner:
                 link=link,
                 drive_service=drive_service,
             )
+            if not link.local_hash or baseline_mtime <= 0:
+                raise RuntimeError("云文档缺少可验证的已同步基线")
+            if cloud_mtime is None or cloud_mtime <= 0:
+                raise RuntimeError("云端对象不在已绑定目录或缺少有效更新时间")
         except Exception as exc:
             status.failed_files += 1
             status.last_error = f"上传前云端状态校验失败: {exc}"
@@ -1436,7 +1439,7 @@ class SyncTaskRunner:
             )
             return True
 
-        if cloud_mtime is None or cloud_mtime <= baseline_mtime + 1.0:
+        if cloud_mtime <= baseline_mtime and link.local_hash:
             return False
 
         db_hash = link.local_hash or ""
@@ -1523,14 +1526,6 @@ class SyncTaskRunner:
         return markdown[:limit]
 
     @staticmethod
-    def _should_reimport_markdown_doc(
-        markdown: str, *, has_uploadable_images: bool = False
-    ) -> bool:
-        return has_markdown_table_exceeding_create_limit(
-            markdown
-        ) and not has_uploadable_images
-
-    @staticmethod
     def _has_uploadable_markdown_images(markdown: str, base_path: str | Path | None) -> bool:
         for match in _MARKDOWN_IMAGE_REF_PATTERN.finditer(markdown):
             ref = _normalize_markdown_resource_ref(match.group(1))
@@ -1585,7 +1580,7 @@ class SyncTaskRunner:
             and link.resource_sync_revision == link.cloud_revision
         ):
             return True
-        return (not has_uploadable_images) and local_images_repaired
+        return False
 
     @staticmethod
     def _is_markdown_table_render_state_synced(
@@ -1645,26 +1640,7 @@ class SyncTaskRunner:
         same_name_files = [
             item for item in existing if item.type == "file" and item.name == path.name
         ]
-        delete_file = getattr(drive_service, "delete_file", None)
-        if callable(delete_file):
-            for item in same_name_files:
-                try:
-                    await delete_file(item.token, item.type)
-                except Exception as exc:
-                    logger.warning(
-                        "删除旧的云端 MD 镜像失败，继续覆盖上传: token={} error={}",
-                        item.token,
-                        exc,
-                    )
-        elif same_name_files:
-            logger.warning("当前 DriveService 不支持删除旧镜像，可能出现同名 MD 副本累积")
-
-        await file_uploader.upload_file(
-            file_path=path,
-            parent_node=mirror_parent,
-            parent_type="explorer",
-            record_db=False,
-        )
+        await publish_mirror(task.id, path, file_uploader, mirror_parent, same_name_files)
         self._record_event(
             status,
             SyncFileEvent(
@@ -1694,10 +1670,10 @@ class SyncTaskRunner:
             return []
         wanted = {self._normalize_local_path_key(path) for path in paths}
         signatures = {}
-        async for local_path, size, mtime in stream_local_signatures(self._link_service, task.id):
-            key = self._normalize_local_path_key(local_path)
+        async for link in stream_task_links(self._link_service, task.id):
+            key = self._normalize_local_path_key(link.local_path)
             if key in wanted:
-                signatures[key] = (size, mtime)
+                signatures[key] = (link.local_size, link.local_mtime, link.local_hash)
         changed: list[Path] = []
         filtered_count = 0
         eligible = [path for path in paths if not self._should_ignore_path(task, path)
@@ -1705,7 +1681,7 @@ class SyncTaskRunner:
         begin_phase("checking", direction="upload", total=len(eligible))
         for path in eligible:
             with runtime_item(str(path)):
-                size, mtime = signatures.get(self._normalize_local_path_key(path), (None, None))
+                size, mtime, digest = signatures.get(self._normalize_local_path_key(path), (None, None, None))
                 if size is None or mtime is None:
                     changed.append(path)
                     continue
@@ -1718,6 +1694,7 @@ class SyncTaskRunner:
                     path.is_file()
                     and stat.st_size == size
                     and abs(stat.st_mtime - mtime) <= 0.001
+                    and digest and await asyncio.to_thread(fingerprint, path) == digest
                 ):
                     filtered_count += 1
                     continue
@@ -1755,11 +1732,9 @@ class SyncTaskRunner:
         if not path.exists() or not path.is_file():
             return None
         try:
-            stat = path.stat()
-            file_hash = calculate_file_hash(path)
+            return signature(path)
         except OSError:
             return None
-        return file_hash, int(stat.st_size), float(stat.st_mtime)
 
     async def _enqueue_local_delete_tombstone(
         self,
@@ -1821,7 +1796,6 @@ class SyncTaskRunner:
             drive_service=drive_service,
             known_cloud_tokens=known_cloud_tokens,
             record_event=self._record_event,
-            cleanup_md_mirror_copy=self._cleanup_md_mirror_copy,
             silence_path=self._silence_path,
         )
 
@@ -1876,21 +1850,6 @@ class SyncTaskRunner:
     def _is_cloud_already_deleted_error(exc: Exception) -> bool:
         return SyncDeleteSyncService.is_cloud_already_deleted_error(exc)
 
-    async def _cleanup_md_mirror_copy(
-        self,
-        *,
-        task: SyncTaskItem,
-        local_path: Path,
-        drive_service: DriveService,
-    ) -> None:
-        await self._cloud_folder_service.cleanup_md_mirror_copy(
-            task=task,
-            local_path=local_path,
-            drive_service=drive_service,
-            supports_md_cloud_mirror=self._supports_md_cloud_mirror,
-            is_cloud_already_deleted_error=self._is_cloud_already_deleted_error,
-        )
-
     async def _find_md_mirror_parent_no_create(
         self,
         *,
@@ -1943,7 +1902,7 @@ class SyncTaskRunner:
         *,
         force: bool = False,
     ) -> None:
-        with runtime_operation("transferring_file"):
+        with runtime_operation("transferring_file"), upload_snapshot(path):
             await self._path_upload_service.upload_file(
                 task,
                 status,
@@ -1953,22 +1912,7 @@ class SyncTaskRunner:
                 force=force,
             )
 
-    async def _cleanup_replaced_cloud_files(
-        self,
-        *,
-        path: Path,
-        new_token: str,
-        parent_token: str,
-        previous_link: SyncLinkItem | None,
-        drive_service: DriveService | None,
-    ) -> None:
-        await self._path_upload_service.cleanup_replaced_cloud_files(
-            path=path,
-            new_token=new_token,
-            parent_token=parent_token,
-            previous_link=previous_link,
-            drive_service=drive_service,
-        )
+            await self._requeue_changed_snapshot(task, path)
 
     async def _bootstrap_block_state(
         self,
@@ -2033,84 +1977,6 @@ class SyncTaskRunner:
             record_event=self._record_event,
         )
 
-    async def _reimport_cloud_doc_for_markdown(
-        self,
-        *,
-        task: SyncTaskItem,
-        status: SyncTaskStatus,
-        path: Path,
-        old_link: SyncLinkItem,
-        file_uploader: FileUploader,
-        drive_service: DriveService,
-        import_task_service: ImportTaskService,
-    ) -> SyncLinkItem | None:
-        return await self._markdown_cloud_doc_service.reimport_cloud_doc_for_markdown(
-            task=task,
-            status=status,
-            path=path,
-            old_link=old_link,
-            file_uploader=file_uploader,
-            drive_service=drive_service,
-            import_task_service=import_task_service,
-            record_event=self._record_event,
-        )
-
-    async def _import_markdown_doc(
-        self,
-        *,
-        task: SyncTaskItem,
-        status: SyncTaskStatus,
-        path: Path,
-        parent_token: str,
-        file_uploader: FileUploader,
-        drive_service: DriveService,
-        import_task_service: ImportTaskService,
-    ) -> DriveFile | None:
-        return await self._markdown_cloud_doc_service.import_markdown_doc(
-            task=task,
-            status=status,
-            path=path,
-            parent_token=parent_token,
-            file_uploader=file_uploader,
-            drive_service=drive_service,
-            import_task_service=import_task_service,
-            record_event=self._record_event,
-        )
-
-    async def _cleanup_duplicate_docs_by_name(
-        self,
-        *,
-        drive_service: DriveService,
-        parent_token: str,
-        expected_name: str,
-        keep_token: str,
-        path: Path,
-    ) -> None:
-        await self._markdown_cloud_doc_service.cleanup_duplicate_docs_by_name(
-            drive_service=drive_service,
-            parent_token=parent_token,
-            expected_name=expected_name,
-            keep_token=keep_token,
-            path=path,
-        )
-
-    async def _cleanup_import_source_file(
-        self,
-        *,
-        drive_service: DriveService,
-        source_file_token: str | None,
-        task_id: str,
-        parent_token: str,
-        source_name: str,
-    ) -> None:
-        await self._markdown_cloud_doc_service.cleanup_import_source_file(
-            drive_service=drive_service,
-            source_file_token=source_file_token,
-            task_id=task_id,
-            parent_token=parent_token,
-            source_name=source_name,
-        )
-
     def _iter_local_files(self, task: SyncTaskItem) -> Iterable[Path]:
         root = Path(task.local_path)
         if not root.exists():
@@ -2122,7 +1988,7 @@ class SyncTaskRunner:
         )
 
     async def _scan_for_unlinked_files(self, task: SyncTaskItem) -> int:
-        """全量扫描本地目录，将没有 SyncLink 的文件加入待上传队列。
+        """全量扫描本地目录，将未绑定或与已确认内容不同的文件加入待上传队列。
 
         用于覆盖以下场景：
         - 文件在 watcher 启动前就已存在（如从 download_only 切换到 bidirectional）
@@ -2133,8 +1999,8 @@ class SyncTaskRunner:
             return 0
 
         linked_paths = {
-            os.path.normcase(os.path.normpath(path))
-            async for path, _, _ in stream_local_signatures(self._link_service, task.id)
+            os.path.normcase(os.path.normpath(link.local_path)): link.local_hash
+            async for link in stream_task_links(self._link_service, task.id)
         }
 
         def _collect_candidates() -> list[Path]:
@@ -2149,7 +2015,11 @@ class SyncTaskRunner:
                 except OSError:
                     pass
                 path_key = os.path.normcase(os.path.normpath(str(path)))
-                if path_key not in linked_paths:
+                baseline = linked_paths.get(path_key)
+                try:
+                    if path_key not in linked_paths or (baseline and fingerprint(path) != baseline):
+                        candidates.append(path)
+                except (OSError, LocalChangeError):
                     candidates.append(path)
             return candidates
 
@@ -2160,11 +2030,16 @@ class SyncTaskRunner:
         queued = len(candidates)
         if queued:
             logger.info(
-                "初始扫描发现 {} 个未同步本地文件: task_id={}", queued, task.id
+                "初始扫描发现 {} 个未同步或变化的本地文件: task_id={}", queued, task.id
             )
         return queued
 
     def _should_ignore_path(self, task: SyncTaskItem, path: Path) -> bool:
+        from src.core.paths import data_dir
+        if path.absolute().is_relative_to(data_dir() / "history"):
+            return True
+        if any(p.startswith((".larksync-stage-", ".larksync-recovery-")) for p in path.parts):
+            return True
         return should_ignore_sync_path(
             task_root=task.local_path,
             path=path,
@@ -2316,33 +2191,6 @@ class SyncTaskRunner:
             parse_mtime=_parse_mtime,
         )
 
-    async def _wait_for_imported_doc(
-        self,
-        *,
-        drive_service: DriveService,
-        folder_token: str,
-        expected_name: str,
-        existing_tokens: set[str],
-    ) -> DriveFile | None:
-        return await self._cloud_folder_service.wait_for_imported_doc(
-            drive_service=drive_service,
-            folder_token=folder_token,
-            expected_name=expected_name,
-            existing_tokens=existing_tokens,
-            poll_attempts=self._import_poll_attempts,
-            poll_interval=self._import_poll_interval,
-        )
-
-    @staticmethod
-    def _resolve_created_doc_mtime(
-        created_doc: DriveFile, fallback_local_mtime: float | None
-    ) -> float:
-        return SyncMarkdownCloudDocService.resolve_created_doc_mtime(
-            created_doc,
-            fallback_local_mtime,
-            parse_mtime=_parse_mtime,
-        )
-
     async def _handle_local_event(self, task: SyncTaskItem, event: FileChangeEvent) -> None:
         if not task_supports_direction(task, "upload"):
             return
@@ -2417,7 +2265,7 @@ class SyncTaskRunner:
         blocks = split_markdown_blocks(markdown)
         if not blocks:
             return False
-        file_hash = calculate_file_hash(file_path)
+        file_hash = calculate_file_hash(source_for(file_path))
         block_hashes = [hash_block(block) for block in blocks]
         existing = await self._block_service.list_blocks(str(file_path), document_id)
         if not existing:
@@ -2491,6 +2339,8 @@ class SyncTaskRunner:
                         user_id_type="open_id",
                         insert_index=insert_index,
                     )
+                    if count <= 0:
+                        raise RuntimeError("文档块转换结果为空，已阻止删除旧块")
                     insert_index += count
                     insert_items.append(
                         BlockStateItem(
@@ -2522,6 +2372,8 @@ class SyncTaskRunner:
                         user_id_type="open_id",
                         insert_index=insert_index,
                     )
+                    if count <= 0:
+                        raise RuntimeError("文档块转换结果为空，已阻止删除旧块")
                     insert_index += count
                     insert_items.append(
                         BlockStateItem(
@@ -2572,7 +2424,7 @@ class SyncTaskRunner:
         if not blocks:
             return
         now = time.time()
-        file_hash = calculate_file_hash(file_path)
+        file_hash = calculate_file_hash(source_for(file_path))
         items: list[BlockStateItem] = []
         for idx, block in enumerate(blocks):
             convert = await docx_service.convert_markdown_with_images(
@@ -2608,9 +2460,16 @@ class SyncTaskRunner:
             local_path = Path(task.local_path) / relative_dir
             if self._should_ignore_path(task, local_path):
                 continue
-            if create_local_dirs and path_supports_direction(task, local_path, "download"):
-                self._silence_path(task.id, local_path)
-                local_path.mkdir(parents=True, exist_ok=True)
+            if not create_local_dirs or not path_supports_direction(task, local_path, "download"):
+                # Upload preflight cannot establish ownership by matching a folder title.
+                continue
+            if not local_path.resolve().is_relative_to(Path(task.local_path).resolve()):
+                continue
+            previous = await self._link_service.get_by_local_path(str(local_path))
+            if previous and (previous.task_id != task.id or previous.cloud_token != node.token):
+                continue
+            self._silence_path(task.id, local_path)
+            local_path.mkdir(parents=True, exist_ok=True)
             token, node_type = _resolve_target(node)
             if node_type != "folder":
                 continue
@@ -2656,30 +2515,8 @@ class SyncTaskRunner:
             updated_at=0.0,
             create_local_dirs=False,
         )
-        files = list(_flatten_files(tree))
-        for node, relative_dir in files:
-            token, node_type = _resolve_target(node)
-            if node_type not in {"docx", "doc", "file", *(_EXPORT_EXTENSION_MAP.keys())}:
-                continue
-            target_dir = Path(task.local_path) / relative_dir
-            if node_type in {"docx", "doc"}:
-                local_path = target_dir / _docx_filename(node.name)
-            elif node_type in _EXPORT_EXTENSION_MAP:
-                local_path = target_dir / _export_filename(
-                    node.name, _EXPORT_EXTENSION_MAP[node_type]
-                )
-            else:
-                local_path = target_dir / sanitize_filename(node.name)
-            if self._should_ignore_path(task, local_path):
-                continue
-            await self._link_service.upsert_link(
-                local_path=str(local_path),
-                cloud_token=token,
-                cloud_type=node_type,
-                task_id=task.id,
-                updated_at=0.0,
-                cloud_parent_token=node.parent_token,
-            )
+        # A directory listing proves membership only. Never assign a file binding,
+        # reset its baseline or authorize a future delete solely from a path match.
 
 def _flatten_files(node: DriveNode, base: Path | None = None) -> Iterable[tuple[DriveNode, Path]]:
     base = base or Path()
@@ -2875,13 +2712,12 @@ def _build_local_resource_signature_entry(
     if _is_remote_or_anchor_resource(lowered):
         return None
     path = _resolve_markdown_resource_path(normalized, base_path)
+    from src.services.sync_path_mode import allows_resource_upload
+    if not allows_resource_upload(path):
+        return f"restricted:{normalized}"
     if not path.exists() or not path.is_file():
         return f"missing:{normalized}"
-    try:
-        stat = path.stat()
-    except OSError:
-        return f"stat-error:{normalized}"
-    return f"{path.as_posix()}|{int(stat.st_size)}|{int(stat.st_mtime_ns)}"
+    return f"{path.as_posix()}|{fingerprint(path)}"
 
 
 def _resolve_target(node: DriveNode) -> tuple[str, str]:

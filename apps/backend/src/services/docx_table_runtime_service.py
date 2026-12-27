@@ -192,15 +192,7 @@ class DocxTableRuntimeService:
             try:
                 items = await self._list_blocks(document_id, user_id_type=user_id_type)
             except Exception as exc:
-                logger.warning(
-                    "获取表格单元格失败: document_id={} table_id={} error={}",
-                    document_id,
-                    table_block.get("block_id"),
-                    exc,
-                )
-                if error_flag is not None:
-                    error_flag["error"] = True
-                return
+                raise RuntimeError("无法核对表格单元格，停止转换") from exc
             for item in items:
                 if item.get("block_id") == table_block.get("block_id"):
                     target_cells = self._extract_children_ids(item)
@@ -208,23 +200,9 @@ class DocxTableRuntimeService:
                         table = item.get("table") or {}
                         target_cells = self._flatten_table_cells(table.get("cells") or [])
                     break
-        if not target_cells:
-            logger.warning(
-                "表格单元格为空，跳过填充: document_id={} table_id={}",
-                document_id,
-                table_block.get("block_id"),
-            )
-            return
-
         if len(target_cells) != len(source_cells):
-            logger.warning(
-                "表格单元格数量不一致: document_id={} table_id={} source={} target={}",
-                document_id,
-                table_block.get("block_id"),
-                len(source_cells),
-                len(target_cells),
-            )
-        limit = min(len(source_cells), len(target_cells))
+            raise RuntimeError("表格单元格数量不一致，停止转换")
+        limit = len(source_cells)
         for idx in range(limit):
             source_cell_id = source_cells[idx]
             target_cell_id = target_cells[idx]

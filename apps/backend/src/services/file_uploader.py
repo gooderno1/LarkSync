@@ -11,6 +11,7 @@ from src.db.models import SyncMapping
 from src.db.session import get_session_maker
 from src.services.feishu_client import FeishuClient
 from src.services.file_hash import calculate_file_hash
+from src.services.file_downloader import FileDownloader
 from src.services.account_runtime import current_open_base_url
 from src.core.account_context import current_account_id
 from src.db.models import LEGACY_ACCOUNT_ID
@@ -24,6 +25,7 @@ class FileUploadError(RuntimeError):
 class UploadResult:
     file_token: str
     file_hash: str
+    version: str | None = None
 
 
 class FileUploader:
@@ -39,12 +41,37 @@ class FileUploader:
         self._simple_upload_limit = simple_upload_limit
         self._session_maker = session_maker
 
+    async def publish_snapshot(
+        self, file_path: Path, parent_node: str, *, existing_token: str | None = None,
+        expected_hash: str | None = None, expected_size: int | None = None,
+        use_local: bool = False,
+    ) -> UploadResult:
+        """Publish immutable bytes. A name match never authorizes an overwrite."""
+        reader = FileDownloader(client=self._client, base_url=self._base_url)
+        local_hash = calculate_file_hash(file_path)
+        size = file_path.stat().st_size
+        if existing_token and not use_local:
+            if not expected_hash or not await reader.matches_file(
+                existing_token, expected_hash=expected_hash, expected_size=expected_size,
+            ):
+                if await reader.matches_file(existing_token, expected_hash=local_hash, expected_size=size):
+                    # The prior write may already have reached Drive.
+                    return UploadResult(existing_token, local_hash)
+                raise FileUploadError("云端内容已变化或缺少基线，未覆盖，需核对版本")
+        result = await self.upload_file(file_path, parent_node, record_db=False, existing_token=existing_token)
+        if existing_token and (result.file_token != existing_token or not result.version):
+            raise FileUploadError("云端身份变化或缺少版本回执，需核对上传结果")
+        if not await reader.matches_file(result.file_token, expected_hash=local_hash, expected_size=size):
+            raise FileUploadError("上传后回读的文件字节不一致，未确认同步")
+        return result
+
     async def upload_file(
         self,
         file_path: str | Path,
         parent_node: str,
         parent_type: str = "explorer",
         record_db: bool = True,
+        existing_token: str | None = None,
     ) -> UploadResult:
         path = Path(file_path)
         if not path.exists():
@@ -54,10 +81,12 @@ class FileUploader:
             raise FileUploadError("文件大小不能为空")
 
         if file_size <= self._simple_upload_limit:
-            file_token = await self._upload_all(path, parent_node, parent_type)
+            receipt = await self._upload_all(path, parent_node, parent_type, existing_token)
         else:
-            file_token = await self._upload_multipart(path, parent_node, parent_type)
+            receipt = await self._upload_multipart(path, parent_node, parent_type, existing_token)
 
+        file_token = str(receipt["file_token"])
+        version = receipt.get("version") or receipt.get("data_version")
         file_hash = calculate_file_hash(path)
         if record_db:
             await self._record_mapping(
@@ -67,11 +96,11 @@ class FileUploader:
                 mtime=path.stat().st_mtime,
             )
 
-        return UploadResult(file_token=file_token, file_hash=file_hash)
+        return UploadResult(file_token, file_hash, str(version) if version else None)
 
     async def _upload_all(
-        self, path: Path, parent_node: str, parent_type: str
-    ) -> str:
+        self, path: Path, parent_node: str, parent_type: str, existing_token: str | None = None
+    ) -> dict[str, Any]:
         file_bytes = path.read_bytes()
         data = {
             "file_name": path.name,
@@ -80,6 +109,8 @@ class FileUploader:
             "size": str(len(file_bytes)),
             "checksum": self._adler32(file_bytes),
         }
+        if existing_token:
+            data["file_token"] = existing_token
         files = {"file": (path.name, file_bytes)}
         response = await self._request_json(
             "POST",
@@ -90,17 +121,19 @@ class FileUploader:
         data = response.get("data")
         if not isinstance(data, dict) or not data.get("file_token"):
             raise FileUploadError("上传文件响应缺少 file_token")
-        return str(data["file_token"])
+        return data
 
     async def _upload_multipart(
-        self, path: Path, parent_node: str, parent_type: str
-    ) -> str:
+        self, path: Path, parent_node: str, parent_type: str, existing_token: str | None = None
+    ) -> dict[str, Any]:
         prepare_payload = {
             "file_name": path.name,
             "parent_type": parent_type,
             "parent_node": parent_node,
             "size": path.stat().st_size,
         }
+        if existing_token:
+            prepare_payload["file_token"] = existing_token
         prepare = await self._request_json(
             "POST",
             f"{self._base_url}/open-apis/drive/v1/files/upload_prepare",
@@ -136,6 +169,8 @@ class FileUploader:
                 )
                 seq += 1
 
+        if seq != int(block_num):
+            raise FileUploadError("分片数量不一致，未提交文件")
         finish_payload = {"upload_id": upload_id, "block_num": block_num}
         finish = await self._request_json(
             "POST",
@@ -145,7 +180,7 @@ class FileUploader:
         finish_data = finish.get("data")
         if not isinstance(finish_data, dict) or not finish_data.get("file_token"):
             raise FileUploadError("完成上传响应缺少 file_token")
-        return str(finish_data["file_token"])
+        return finish_data
 
     async def _record_mapping(
         self, file_hash: str, file_token: str, local_path: str, mtime: float

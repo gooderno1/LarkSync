@@ -132,7 +132,7 @@ async def test_create_from_convert_wraps_first_level_blocks_when_root_near_limit
 
 
 @pytest.mark.asyncio
-async def test_replace_document_content_deletes_minimal_tail_before_create_when_root_full(
+async def test_replace_document_content_never_deletes_old_blocks_to_make_room(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(content_write_module, "MAX_CHILDREN_PER_BLOCK", 6)
@@ -153,32 +153,12 @@ async def test_replace_document_content_deletes_minimal_tail_before_create_when_
         operation_log=operations,
     )
 
-    await service.replace_document_content(
-        document_id="doc-overflow",
-        markdown="content",
-        update_mode="full",
-    )
+    with pytest.raises(RuntimeError, match="保留旧内容"):
+        await service.replace_document_content(
+            document_id="doc-overflow", markdown="content", update_mode="full",
+        )
 
-    assert [name for name, _ in operations] == ["delete", "create", "delete"]
-
-    first_delete = operations[0][1]
-    assert first_delete == {
-        "document_id": "doc-overflow",
-        "block_id": "root",
-        "start_index": 4,
-        "end_index": 6,
-    }
-
-    create_kwargs = operations[1][1]
-    assert create_kwargs["child_ids"] == ["b1", "b2"]
-
-    second_delete = operations[2][1]
-    assert second_delete == {
-        "document_id": "doc-overflow",
-        "block_id": "root",
-        "start_index": 0,
-        "end_index": 4,
-    }
+    assert operations == []
 
 
 @pytest.mark.asyncio

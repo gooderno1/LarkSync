@@ -118,28 +118,10 @@ class DocxContentWriteService:
 
         if not partial_applied:
             remaining_old_children = len(children)
-            overflow = (
-                remaining_old_children
-                + len(convert.first_level_block_ids)
-                - MAX_CHILDREN_PER_BLOCK
-            )
-            if overflow > 0:
-                delete_start = max(0, remaining_old_children - overflow)
-                logger.warning(
-                    "根块子节点接近上限，先删除尾部旧块腾位: document_id={} current_children={} new_first_level={} overflow={}",
-                    document_id,
-                    remaining_old_children,
-                    len(convert.first_level_block_ids),
-                    overflow,
-                )
-                await self._delete_children(
-                    document_id=document_id,
-                    block_id=root_block["block_id"],
-                    start_index=delete_start,
-                    end_index=remaining_old_children,
-                )
-                remaining_old_children = delete_start
-
+            if not convert.first_level_block_ids and children:
+                raise self._service_error_cls("转换结果为空，已保留旧内容")
+            if remaining_old_children >= MAX_CHILDREN_PER_BLOCK:
+                raise self._service_error_cls("没有空间可验证新内容，已保留旧内容")
             ok = await self.create_from_convert(
                 document_id=document_id,
                 root_block_id=root_block["block_id"],
@@ -239,6 +221,8 @@ class DocxContentWriteService:
             base_path=base_path,
         )
         convert = self._normalize_convert(convert)
+        if not convert.first_level_block_ids:
+            raise self._service_error_cls("转换结果为空，停止插入")
         ok = await self.create_from_convert(
             document_id=document_id,
             root_block_id=root_block_id,

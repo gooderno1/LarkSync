@@ -1695,15 +1695,14 @@ async def test_replace_document_content_populates_table_cells_without_creating_c
                         "block_id": "new_table",
                         "block_type": 31,
                         "children": ["cellA", "cellB"],
+                        "table": {"property": {"row_size": 1, "column_size": 2}},
                     }
                 ]
             },
         },
         {"code": 0, "data": {"children": [{"block_id": "np1"}]}},
         {"code": 0, "data": {}},
-        {"code": 0, "data": {}},
         {"code": 0, "data": {"children": [{"block_id": "np2"}]}},
-        {"code": 0, "data": {}},
         {"code": 0, "data": {}},
     ]
     client = FakeClient(responses)

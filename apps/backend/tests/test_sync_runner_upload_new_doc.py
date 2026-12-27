@@ -61,6 +61,10 @@ class FakeFileUploader:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
 
+    async def publish_snapshot(self, file_path, parent_node, *, existing_token=None, **kwargs):
+        self.calls.append((str(file_path), parent_node))
+        return UploadResult(file_token=existing_token or "file-token", file_hash=calculate_file_hash(file_path))
+
     async def upload_file(self, file_path: Path, parent_node: str, parent_type: str = "explorer", record_db: bool = True):
         self.calls.append((str(file_path), parent_node))
         return UploadResult(file_token="file-token", file_hash="hash")
@@ -69,6 +73,10 @@ class FakeFileUploader:
 class FakeImportTaskService:
     def __init__(self) -> None:
         self.calls: list[dict] = []
+
+    async def wait_for_result(self, ticket, **kwargs):
+        assert ticket == "ticket-1"
+        return "doc-new"
 
     async def create_import_task(self, **kwargs):
         self.calls.append(kwargs)
@@ -249,6 +257,7 @@ async def test_upload_markdown_creates_cloud_doc(tmp_path: Path) -> None:
     assert link_service.calls[0].cloud_mtime == 1001.0
     assert link_service.calls[0].local_hash == file_hash
     assert link_service.calls[0].cloud_revision == "doc-new@1001000"
+    assert len(link_service.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -394,7 +403,7 @@ async def test_upload_markdown_with_local_image_repairs_same_hash_link_once(
         cloud_token="doc-existing",
         cloud_type="docx",
         task_id="task-1",
-        updated_at=0.0,
+        updated_at=1000.0,
         local_hash=file_hash,
         cloud_revision="doc-existing@1",
     )
@@ -405,6 +414,10 @@ async def test_upload_markdown_with_local_image_repairs_same_hash_link_once(
         link_service=link_service,
         import_task_service=FakeImportTaskService(),
     )
+    async def _cloud_baseline(**kwargs):
+        return 1000.0
+
+    runner._fetch_linked_cloud_mtime = _cloud_baseline
     runner._block_service = FakeBlockService()
     runner._block_service.storage[(str(markdown_path), "doc-existing")] = [
         BlockStateItem(
@@ -472,7 +485,10 @@ async def test_upload_markdown_skips_when_resource_baseline_matches_current_clou
     runner = SyncTaskRunner(
         docx_service=FakeDocxService(),
         file_uploader=FakeFileUploader(),
-        drive_service=FakeDriveService([]),
+        drive_service=FakeDriveService([DriveFileList(
+            files=[DriveFile(token="doc-existing", name=markdown_path.stem, type="docx", modified_time="1000")],
+            has_more=False, next_page_token=None,
+        )]),
         link_service=link_service,
         import_task_service=FakeImportTaskService(),
     )
@@ -560,7 +576,7 @@ async def test_upload_file_updates_link_timestamp(tmp_path: Path, monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_upload_file_replaces_previous_cloud_file_and_cleans_same_name_duplicates(
+async def test_upload_file_preserves_previous_identity_and_unrelated_same_name_files(
     tmp_path: Path,
 ) -> None:
     file_path = tmp_path / "report.pdf"
@@ -622,12 +638,12 @@ async def test_upload_file_replaces_previous_cloud_file_and_cleans_same_name_dup
 
     assert status.failed_files == 0
     assert status.completed_files == 1
-    assert drive_service.deleted == [(old_token, "file"), (duplicate_token, "file")]
-    assert link_service.links[str(file_path)].cloud_token == "file-token"
+    assert drive_service.deleted == []
+    assert link_service.links[str(file_path)].cloud_token == old_token
 
 
 @pytest.mark.asyncio
-async def test_upload_markdown_reuses_existing_doc_without_new_import(tmp_path: Path) -> None:
+async def test_upload_markdown_refuses_to_claim_unknown_same_name_doc(tmp_path: Path) -> None:
     markdown_path = tmp_path / "复用文档.md"
     markdown_path.write_text("# Reuse", encoding="utf-8")
 
@@ -668,11 +684,12 @@ async def test_upload_markdown_reuses_existing_doc_without_new_import(tmp_path: 
         runner._import_task_service,
     )
 
-    assert status.failed_files == 0
-    assert status.completed_files == 1
+    assert status.failed_files == 1
+    assert status.completed_files == 0
     assert runner._import_task_service.calls == []
     assert runner._file_uploader.calls == []
-    assert runner._docx_service.replace_calls[0][0] == "doc-existing"
+    assert runner._docx_service.replace_calls == []
+    assert runner._link_service.calls == []
     assert runner._drive_service.deleted == []
 
 
@@ -837,7 +854,8 @@ async def test_upload_markdown_forces_full_replace_for_existing_large_table_doc(
         cloud_token="doc-old",
         cloud_type="docx",
         task_id="task-1",
-        updated_at=0.0,
+        updated_at=1000.0,
+        local_hash="old",
         cloud_parent_token="fld-1",
     )
 
@@ -849,6 +867,10 @@ async def test_upload_markdown_forces_full_replace_for_existing_large_table_doc(
         link_service=link_service,
         import_task_service=FakeImportTaskService(),
     )
+    async def _cloud_baseline(**kwargs):
+        return 1000.0
+
+    runner._fetch_linked_cloud_mtime = _cloud_baseline
     runner._block_service = FakeBlockService()
 
     task = SyncTaskItem(
@@ -910,7 +932,7 @@ async def test_upload_markdown_repairs_previous_table_marker_large_table_link_on
         cloud_token="doc-existing",
         cloud_type="docx",
         task_id="task-1",
-        updated_at=0.0,
+        updated_at=1000.0,
         local_hash=file_hash,
         cloud_revision="doc-existing@1#md-table-render-v9",
     )
@@ -922,6 +944,10 @@ async def test_upload_markdown_repairs_previous_table_marker_large_table_link_on
         link_service=link_service,
         import_task_service=FakeImportTaskService(),
     )
+    async def _cloud_baseline(**kwargs):
+        return 1000.0
+
+    runner._fetch_linked_cloud_mtime = _cloud_baseline
     runner._block_service = FakeBlockService()
     runner._block_service.storage[(str(markdown_path), "doc-existing")] = [
         BlockStateItem(
@@ -981,7 +1007,8 @@ async def test_upload_markdown_syncs_md_copy_to_cloud_mirror_folder(tmp_path: Pa
         cloud_token="doc-existing",
         cloud_type="docx",
         task_id="task-1",
-        updated_at=0.0,
+        updated_at=1000.0,
+        local_hash="old",
     )
 
     mirror_drive = FakeMirrorDriveService()
@@ -993,6 +1020,10 @@ async def test_upload_markdown_syncs_md_copy_to_cloud_mirror_folder(tmp_path: Pa
         link_service=link_service,
         import_task_service=FakeImportTaskService(),
     )
+    async def _cloud_baseline(**kwargs):
+        return 1000.0
+
+    runner._fetch_linked_cloud_mtime = _cloud_baseline
     runner._block_service = FakeBlockService()
 
     task = SyncTaskItem(
@@ -1024,7 +1055,8 @@ async def test_upload_markdown_syncs_md_copy_to_cloud_mirror_folder(tmp_path: Pa
     assert status.completed_files == 1
     assert any(name == "_LarkSync_MD_Mirror" for _, name in mirror_drive.created_folders)
     assert len(uploader.calls) == 1
-    assert uploader.calls[0][0] == str(markdown_path)
+    assert Path(uploader.calls[0][0]).name == markdown_path.name
+    assert uploader.calls[0][0] != str(markdown_path)
     assert any(event.status == "mirrored" for event in status.last_files)
 
 
@@ -1039,7 +1071,8 @@ async def test_upload_markdown_doc_only_mode_skips_cloud_mirror(tmp_path: Path) 
         cloud_token="doc-existing",
         cloud_type="docx",
         task_id="task-1",
-        updated_at=0.0,
+        updated_at=1000.0,
+        local_hash="old",
     )
 
     mirror_drive = FakeMirrorDriveService()
@@ -1051,6 +1084,10 @@ async def test_upload_markdown_doc_only_mode_skips_cloud_mirror(tmp_path: Path) 
         link_service=link_service,
         import_task_service=FakeImportTaskService(),
     )
+    async def _cloud_baseline(**kwargs):
+        return 1000.0
+
+    runner._fetch_linked_cloud_mtime = _cloud_baseline
     runner._block_service = FakeBlockService()
 
     task = SyncTaskItem(
@@ -1302,11 +1339,11 @@ async def test_upload_markdown_with_file_link_uses_file_upload(tmp_path: Path) -
     assert runner._block_service.replace_calls == 0
     assert runner._file_uploader.calls[0][1] == "fld-1"
     assert link_service.links[str(markdown_path)].cloud_type == "file"
-    assert link_service.links[str(markdown_path)].cloud_token == "file-token"
+    assert link_service.links[str(markdown_path)].cloud_token == "file-legacy-token"
 
 
 @pytest.mark.asyncio
-async def test_upload_markdown_import_failure_still_cleans_source_md(tmp_path: Path) -> None:
+async def test_upload_markdown_import_failure_preserves_source_md(tmp_path: Path) -> None:
     markdown_path = tmp_path / "导入失败清理.md"
     markdown_path.write_text("# Title", encoding="utf-8")
 
@@ -1349,7 +1386,7 @@ async def test_upload_markdown_import_failure_still_cleans_source_md(tmp_path: P
 
     assert status.failed_files == 1
     assert status.completed_files == 0
-    assert drive.deleted == [("file-token", "file")]
+    assert drive.deleted == []
 
 
 @pytest.mark.asyncio
@@ -1363,7 +1400,8 @@ async def test_upload_markdown_partial_mode_raises_without_block_state(tmp_path:
         cloud_token="doc-existing",
         cloud_type="docx",
         task_id="task-1",
-        updated_at=0.0,
+        updated_at=1000.0,
+        local_hash="old",
     )
 
     runner = SyncTaskRunner(
@@ -1373,6 +1411,10 @@ async def test_upload_markdown_partial_mode_raises_without_block_state(tmp_path:
         link_service=link_service,
         import_task_service=FakeImportTaskService(),
     )
+    async def _cloud_baseline(**kwargs):
+        return 1000.0
+
+    runner._fetch_linked_cloud_mtime = _cloud_baseline
     runner._block_service = FakeBlockService()
 
     async def _raise_partial(*args, **kwargs):
@@ -1418,13 +1460,17 @@ async def test_upload_markdown_partial_bootstraps_block_state(tmp_path: Path) ->
         cloud_token="doc-existing",
         cloud_type="docx",
         task_id="task-1",
-        updated_at=0.0,
+        updated_at=1000.0,
+        local_hash="old",
     )
 
     runner = SyncTaskRunner(
         docx_service=FakeDocxService(),
         file_uploader=FakeFileUploader(),
-        drive_service=FakeDriveService([]),
+        drive_service=FakeDriveService([DriveFileList(
+            files=[DriveFile(token="doc-existing", name=markdown_path.stem, type="docx", modified_time="1000")],
+            has_more=False, next_page_token=None,
+        )]),
         link_service=link_service,
         import_task_service=FakeImportTaskService(),
     )

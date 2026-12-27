@@ -9,11 +9,12 @@ from loguru import logger
 from src.services.docx_service import DocxService
 from src.services.drive_service import DriveService
 from src.services.file_uploader import FileUploader
+from src.services.transfer_guard import CreationGuard, source_for
 from src.services.import_task_service import ImportTaskService
-from src.services.sync_link_service import SyncLinkItem, SyncLinkService
+from src.services.sync_link_service import SyncLinkService
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_task_service import SyncTaskItem
-from src.services.sync_path_mode import path_supports_direction, task_for_path
+from src.services.sync_path_mode import path_supports_direction, task_for_path, resource_scope
 
 ShouldIgnorePathFn = Callable[[SyncTaskItem, Path], bool]
 ShouldUploadMarkdownDocFn = Callable[[SyncTaskItem], bool]
@@ -73,6 +74,7 @@ class SyncPathUploadService:
                 status, SyncFileEvent(path=key, status="skipped", message="对象同步方式为仅下载，跳过上传"), None,
             )
             return
+        original = task
         task = task_for_path(task, path)
         if key in self._uploading_paths:
             status.skipped_files += 1
@@ -114,16 +116,17 @@ class SyncPathUploadService:
                         path,
                     )
                     return
-                await self._upload_markdown(
-                    task,
-                    status,
-                    path,
-                    docx_service,
-                    file_uploader,
-                    drive_service,
-                    import_task_service,
-                    force=force,
-                )
+                with resource_scope(original):
+                    await self._upload_markdown(
+                        task,
+                        status,
+                        path,
+                        docx_service,
+                        file_uploader,
+                        drive_service,
+                        import_task_service,
+                        force=force,
+                    )
                 return
             await self._upload_file_callback(
                 task,
@@ -147,7 +150,9 @@ class SyncPathUploadService:
         force: bool = False,
     ) -> None:
         link = await self._link_service.get_by_local_path(str(path))
-        signature = self._get_local_signature(path)
+        if link and link.task_id != task.id:
+            raise RuntimeError("此路径属于其他任务，未覆盖")
+        signature = self._get_local_signature(source_for(path))
         if not signature:
             status.failed_files += 1
             self._record_event(
@@ -184,19 +189,6 @@ class SyncPathUploadService:
                     None,
                 )
                 return
-            if (
-                task.sync_mode != "upload_only"
-                and not force
-                and not link.local_hash
-                and file_mtime <= (link.updated_at + 1.0)
-            ):
-                status.skipped_files += 1
-                self._record_event(
-                    status,
-                    SyncFileEvent(path=str(path), status="skipped", message="本地未变更"),
-                    None,
-                )
-                return
         if link and link.cloud_type != "file":
             status.failed_files += 1
             self._record_event(
@@ -216,19 +208,19 @@ class SyncPathUploadService:
             parent_token = task.cloud_folder_token
 
         logger.info("上传文件: task_id={} path={} parent={}", task.id, path, parent_token)
-        result = await file_uploader.upload_file(
-            file_path=path,
-            parent_node=parent_token,
-            parent_type="explorer",
+        guard = CreationGuard(task.id, path, "file")
+        if not link:
+            if drive_service and any(
+                obj.name == path.name for obj in await self._list_files_all(drive_service, parent_token)
+            ):
+                raise RuntimeError("云端存在未确认的同名文件，请先核对同步关系")
+            guard.begin(file_hash)
+        result = await file_uploader.publish_snapshot(
+            source_for(path), parent_token, existing_token=link.cloud_token if link else None,
+            expected_hash=link.local_hash if link else None, expected_size=link.local_size if link else None,
+            use_local=force and status.trigger_source == "conflict_resolution",
         )
         synced_at = time.time()
-        await self.cleanup_replaced_cloud_files(
-            path=path,
-            new_token=result.file_token,
-            parent_token=parent_token,
-            previous_link=link,
-            drive_service=drive_service,
-        )
         await self._link_service.upsert_link(
             local_path=str(path),
             cloud_token=result.file_token,
@@ -239,57 +231,12 @@ class SyncPathUploadService:
             local_hash=file_hash,
             local_size=file_size,
             local_mtime=file_mtime,
-            cloud_revision=self._build_cloud_revision(result.file_token, synced_at),
+            cloud_revision=result.version or self._build_cloud_revision(result.file_token, synced_at),
             cloud_mtime=synced_at,
         )
+        guard.finish()
         status.completed_files += 1
         self._record_event(status, SyncFileEvent(path=str(path), status="uploaded"), None)
-
-    async def cleanup_replaced_cloud_files(
-        self,
-        *,
-        path: Path,
-        new_token: str,
-        parent_token: str,
-        previous_link: SyncLinkItem | None,
-        drive_service: DriveService | None,
-    ) -> None:
-        delete_file = getattr(drive_service, "delete_file", None) if drive_service else None
-        if not callable(delete_file):
-            return
-
-        stale_tokens: list[str] = []
-        seen_tokens: set[str] = set()
-
-        def _append_stale(token: str | None) -> None:
-            normalized = (token or "").strip()
-            if not normalized or normalized == new_token or normalized in seen_tokens:
-                return
-            seen_tokens.add(normalized)
-            stale_tokens.append(normalized)
-
-        if previous_link and previous_link.cloud_type == "file":
-            _append_stale(previous_link.cloud_token)
-
-        if drive_service:
-            try:
-                existing = await self._list_files_all(drive_service, parent_token)
-            except Exception:
-                logger.warning(
-                    "列出云端文件失败，跳过同名副本清理: parent={} path={}",
-                    parent_token,
-                    path,
-                )
-            else:
-                for item in existing:
-                    if item.type == "file" and item.name == path.name:
-                        _append_stale(item.token)
-
-        for token in stale_tokens:
-            try:
-                await delete_file(token, "file")
-            except Exception:
-                logger.warning("删除旧云端文件失败，保留最新映射: token={} path={}", token, path)
 
 
 __all__ = ["SyncPathUploadService"]

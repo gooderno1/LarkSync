@@ -45,7 +45,7 @@ class FileDownloader:
         return await self._download_to_path(url, file_name, target_dir, mtime)
 
     async def matches_file(
-        self, file_token: str, *, expected_hash: str, expected_size: int,
+        self, file_token: str, *, expected_hash: str, expected_size: int | None,
     ) -> bool:
         """Verify binary content without writing files or buffering the response."""
         url = f"{self._base_url}/open-apis/drive/v1/files/{file_token}/download"
@@ -56,10 +56,10 @@ class FileDownloader:
             size = 0
             async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
                 size += len(chunk)
-                if size > expected_size:
+                if expected_size is not None and size > expected_size:
                     return False
                 hasher.update(chunk)
-            return size == expected_size and hasher.hexdigest() == expected_hash
+            return (expected_size is None or size == expected_size) and hasher.hexdigest() == expected_hash
 
     async def _download_to_path(
         self,

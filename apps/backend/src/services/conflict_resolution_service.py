@@ -4,8 +4,9 @@ from pathlib import Path
 
 from src.services.conflict_service import ConflictItem, ConflictService
 from src.services.sync_link_service import SyncLinkService
+from src.services.transfer_guard import fingerprint
 from src.services.sync_runner import SyncTaskRunner
-from src.services.sync_task_service import SyncTaskItem, SyncTaskService
+from src.services.sync_task_service import SyncTaskService
 
 
 class ConflictResolutionError(RuntimeError):
@@ -36,58 +37,31 @@ class ConflictResolutionService:
         conflict = await self._conflict_service.get_conflict(conflict_id)
         if not conflict:
             return None
-        task = await self._resolve_task_for_conflict(conflict)
-        if task is None:
-            raise ConflictResolutionError("未找到关联同步任务")
+        if conflict.resolved:
+            raise ConflictResolutionError("此冲突已处理")
         path = Path(conflict.local_path)
+        link = await self._link_service.get_by_local_path(conflict.local_path)
+        if (not link or link.cloud_token != conflict.cloud_token
+                or (link.local_hash or "") != conflict.db_hash):
+            raise ConflictResolutionError("同步关系或基线已改变，请重新检查冲突")
+        task = await self._task_service.get_task(link.task_id)
+        if not task or not path.resolve().is_relative_to(Path(task.local_path).resolve()):
+            raise ConflictResolutionError("未找到关联同步任务")
         try:
+            if not conflict.local_hash or fingerprint(path) != conflict.local_hash:
+                raise ConflictResolutionError("本地内容已再次修改，请重新检查冲突")
             if action == "use_local":
-                await runner.run_conflict_upload(task, path)
+                result = await runner.run_conflict_upload(task, path)
             elif action == "use_cloud":
-                await runner.run_conflict_download(task, path, conflict.cloud_token)
+                result = await runner.run_conflict_download(task, path, conflict.cloud_token)
             else:
                 raise ConflictResolutionError(f"不支持的冲突解决动作: {action}")
+            if result.state != "success" or result.failed_files or result.completed_files != 1:
+                raise ConflictResolutionError("操作未确认完成，保留冲突记录")
         except ConflictResolutionError:
             raise
         except Exception as exc:
             raise ConflictResolutionError(str(exc)) from exc
         return await self._conflict_service.resolve(conflict_id, action)
-
-    async def _resolve_task_for_conflict(
-        self, conflict: ConflictItem
-    ) -> SyncTaskItem | None:
-        link = await self._link_service.get_by_local_path(conflict.local_path)
-        if link:
-            task = await self._task_service.get_task(link.task_id)
-            if task:
-                return task
-        local_path = Path(conflict.local_path)
-        try:
-            target = local_path.resolve(strict=False)
-        except Exception:
-            target = local_path
-        tasks = await self._task_service.list_tasks()
-        matched: list[tuple[int, SyncTaskItem]] = []
-        for task in tasks:
-            root = Path(task.local_path)
-            try:
-                root = root.resolve(strict=False)
-            except Exception:
-                pass
-            if self._path_within(target, root):
-                matched.append((len(str(root)), task))
-        if not matched:
-            return None
-        matched.sort(key=lambda item: item[0], reverse=True)
-        return matched[0][1]
-
-    @staticmethod
-    def _path_within(target: Path, root: Path) -> bool:
-        try:
-            target.relative_to(root)
-            return True
-        except ValueError:
-            return False
-
 
 __all__ = ["ConflictResolutionError", "ConflictResolutionService"]

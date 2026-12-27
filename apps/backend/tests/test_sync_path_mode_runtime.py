@@ -144,7 +144,7 @@ async def test_conflict_resolution_cannot_override_direction_rules(tmp_path: Pat
 @pytest.mark.asyncio
 async def test_cloud_folder_mapping_does_not_create_upload_only_directories(tmp_path: Path) -> None:
     runner = make_runner()
-    runner._link_service = SimpleNamespace(upsert_link=AsyncMock())
+    runner._link_service = SimpleNamespace(upsert_link=AsyncMock(), get_by_local_path=AsyncMock(return_value=None))
     task = make_task(tmp_path, rules=[rule("drafts", "upload_only"), rule("drafts/reference", "download_only")])
     await runner._sync_cloud_folder_links(task, [
         (DriveNode(token="drafts", name="drafts", type="folder"), Path("drafts")),
@@ -152,7 +152,8 @@ async def test_cloud_folder_mapping_does_not_create_upload_only_directories(tmp_
     ])
     assert not (tmp_path / "drafts").exists()
     assert (tmp_path / "archive").is_dir()
-    assert runner._link_service.upsert_link.await_count == 2
+    runner._link_service.upsert_link.assert_awaited_once()
+    assert runner._link_service.upsert_link.await_args.kwargs['cloud_token'] == 'archive'
     await runner._sync_cloud_folder_links(task, [
         (DriveNode(token="reference", name="reference", type="folder"), Path("drafts/reference")),
     ])

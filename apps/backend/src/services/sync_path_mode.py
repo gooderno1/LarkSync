@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Literal
@@ -12,6 +14,33 @@ if TYPE_CHECKING:
     from src.services.sync_task_service import SyncTaskItem
 
 SyncDirection = Literal["upload", "download"]
+_resource_task: ContextVar[SyncTaskItem | None] = ContextVar("resource_task", default=None)
+
+
+@contextmanager
+def resource_scope(task: SyncTaskItem):
+    """Resolve each attachment against the original task, never the document override."""
+    marker = _resource_task.set(task)
+    try:
+        yield
+    finally:
+        _resource_task.reset(marker)
+
+
+def allows_resource_upload(path: Path, task: SyncTaskItem | None = None) -> bool:
+    task = _resource_task.get() or task
+    if task is None:
+        return True
+    if not path_supports_direction(task, path, "upload") or path.is_symlink():
+        return False
+    relative = _relative_key(task, path)
+    if not relative:
+        return False
+    for ignored in task.ignored_subpaths:
+        key = _key(ignored.replace("\\", "/").strip("/"))
+        if relative == key or relative.startswith(f"{key}/"):
+            return False
+    return True
 
 
 def _key(path: str) -> str:

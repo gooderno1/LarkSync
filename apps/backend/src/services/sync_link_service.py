@@ -133,7 +133,8 @@ class SyncLinkService:
                     )
                 await session.commit()
         except SQLAlchemyError:
-            logger.exception("同步映射写入失败，已跳过持久化: {}", local_path)
+            logger.exception("同步映射写入失败，未确认同步: {}", local_path)
+            raise
         return SyncLinkItem(
             account_id=self._account_id(),
             local_path=local_path,
@@ -163,8 +164,8 @@ class SyncLinkService:
                     return None
                 return self._to_item(record)
         except SQLAlchemyError:
-            logger.exception("同步映射读取失败，已忽略: {}", local_path)
-            return None
+            logger.exception("同步映射读取失败，阻止重新创建: {}", local_path)
+            raise
 
     async def iter_local_signatures(
         self, task_id: str, *, batch_size: int = 256,

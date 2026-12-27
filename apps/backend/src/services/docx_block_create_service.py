@@ -7,8 +7,7 @@ from typing import Any, Awaitable, Callable, Iterable
 
 from loguru import logger
 
-from src.services.file_uploader import FileUploadError
-from src.services.media_uploader import MediaUploadError
+from src.services.docx_revision import active_write
 from src.services.transcoder import BLOCK_TYPE_FILE, BLOCK_TYPE_TABLE
 
 RequestJsonFn = Callable[..., Awaitable[dict[str, Any]]]
@@ -161,6 +160,10 @@ class DocxBlockCreateService:
                     json=payload,
                 )
             except Exception as exc:
+                # A request may have succeeded before a gateway timeout. No blind
+                # split or format downgrade during managed synchronization.
+                if active_write() is not None:
+                    raise
                 await self.handle_create_children_error(
                     exc,
                     document_id=document_id,
@@ -177,8 +180,8 @@ class DocxBlockCreateService:
                 continue
             data = response.get("data") or {}
             created = data.get("children", [])
-            if not isinstance(created, list):
-                raise self._service_error_cls("创建块响应缺少 children")
+            if not isinstance(created, list) or len(created) != len(chunk):
+                raise self._service_error_cls("创建块回执数量与请求不符")
 
             if image_uploads:
                 await self._upload_created_images(
@@ -362,10 +365,10 @@ class DocxBlockCreateService:
     ) -> None:
         for idx, image_path in image_uploads:
             if idx >= len(created):
-                continue
+                raise self._service_error_cls("图片块创建缺少回执")
             new_id = created[idx].get("block_id")
             if not new_id:
-                continue
+                raise self._service_error_cls("图片块创建缺少身份")
             try:
                 token = await self._media_uploader.upload_image(
                     image_path,
@@ -379,22 +382,8 @@ class DocxBlockCreateService:
                     image_path=image_path,
                     user_id_type=user_id_type,
                 )
-            except MediaUploadError as exc:
-                logger.error(
-                    "图片上传失败: document_id={} block_id={} path={} error={}",
-                    document_id,
-                    new_id,
-                    image_path,
-                    exc,
-                )
             except Exception as exc:
-                logger.error(
-                    "图片块回填失败: document_id={} block_id={} path={} error={}",
-                    document_id,
-                    new_id,
-                    image_path,
-                    exc,
-                )
+                raise self._service_error_cls(f"图片上传或回填失败: {image_path.name} ({exc})") from exc
 
     async def _upload_created_files(
         self,
@@ -406,7 +395,7 @@ class DocxBlockCreateService:
     ) -> None:
         for idx, file_path in file_uploads:
             if idx >= len(created):
-                continue
+                raise self._service_error_cls("附件块创建缺少回执")
             new_block = created[idx]
             target_file_block_id = extract_file_block_id(new_block)
             if not target_file_block_id:
@@ -416,7 +405,7 @@ class DocxBlockCreateService:
                     file_path,
                     self._truncate_payload(new_block),
                 )
-                continue
+                raise self._service_error_cls("附件块没有可回填的目标")
             try:
                 upload = await self._file_uploader.upload_file(
                     file_path=file_path,
@@ -430,22 +419,8 @@ class DocxBlockCreateService:
                     token=upload.file_token,
                     user_id_type=user_id_type,
                 )
-            except FileUploadError as exc:
-                logger.error(
-                    "附件上传失败: document_id={} block_id={} path={} error={}",
-                    document_id,
-                    target_file_block_id,
-                    file_path,
-                    exc,
-                )
             except Exception as exc:
-                logger.error(
-                    "附件块回填失败: document_id={} block_id={} path={} error={}",
-                    document_id,
-                    target_file_block_id,
-                    file_path,
-                    exc,
-                )
+                raise self._service_error_cls(f"附件上传或回填失败: {file_path.name} ({exc})") from exc
 
 
 __all__ = [

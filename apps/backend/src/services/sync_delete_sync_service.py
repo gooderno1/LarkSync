@@ -17,8 +17,9 @@ from src.services.sync_block_service import SyncBlockService
 from src.services.sync_link_service import SyncLinkItem, SyncLinkService
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_task_service import SyncTaskItem
-from src.services.sync_path_mode import can_delete_path, path_supports_direction
+from src.services.sync_path_mode import can_delete_path
 from src.services.sync_tombstone_service import SyncTombstoneService
+from src.services.transfer_guard import fingerprint, keep_version, recover_swap
 
 ShouldIgnorePath = Callable[[SyncTaskItem, Path], bool]
 RecordEvent = Callable[[SyncTaskStatus, SyncFileEvent, SyncTaskItem | None], None]
@@ -287,7 +288,7 @@ class SyncDeleteSyncService:
         status: SyncTaskStatus,
         drive_service: DriveService,
         record_event: RecordEvent,
-        cleanup_md_mirror_copy: CleanupMdMirror,
+        cleanup_md_mirror_copy: CleanupMdMirror | None = None,
         silence_path: SilencePath,
         known_cloud_tokens: set[str] | None = None,
     ) -> None:
@@ -335,6 +336,18 @@ class SyncDeleteSyncService:
                             task,
                         )
                         continue
+                    binding = await self._link_service.get_by_local_path(tombstone.local_path)
+                    if (binding is None or binding.task_id != task.id
+                            or binding.cloud_token != tombstone.cloud_token
+                            or binding.cloud_type != tombstone.cloud_type
+                            or not local_path.resolve().is_relative_to(Path(task.local_path).resolve())
+                            or local_path.is_symlink()):
+                        await self._tombstone_service.mark_status(
+                            tombstone.id, status="cancelled", reason="同步关系变化，取消旧删除请求",
+                        )
+                        continue
+                    if tombstone.cloud_type != "folder":
+                        recover_swap(task.id, local_path)
                     direction = "upload" if tombstone.source == "local" else "download"
                     if not can_delete_path(
                         task, local_path, direction, is_directory=tombstone.cloud_type == "folder",
@@ -347,6 +360,9 @@ class SyncDeleteSyncService:
                             SyncFileEvent(path=str(local_path), status="skipped", message="对象规则已变更，取消删除联动"),
                             task,
                         )
+                        continue
+                    if tombstone.source == "cloud" and known_cloud_tokens is None:
+                        # The upload path did not perform a complete remote scan.
                         continue
                     if tombstone.source == "local":
                         if local_path.exists():
@@ -407,11 +423,6 @@ class SyncDeleteSyncService:
                                     )
                                 else:
                                     raise
-                        await cleanup_md_mirror_copy(
-                            task=task,
-                            local_path=local_path,
-                            drive_service=drive_service,
-                        )
                         await self.cleanup_deleted_state(
                             task_id=task.id,
                             local_path=tombstone.local_path,
@@ -442,25 +453,24 @@ class SyncDeleteSyncService:
                             )
                             continue
 
-                    if path_supports_direction(task, local_path, "upload"):
-                        await cleanup_md_mirror_copy(
-                            task=task, local_path=local_path, drive_service=drive_service,
-                        )
-
                     if local_path.exists():
-                        if policy == DeletePolicy.strict:
-                            if local_path.is_dir():
-                                shutil.rmtree(local_path, ignore_errors=True)
-                            else:
-                                local_path.unlink(missing_ok=True)
-                            local_message = "本地文件已删除"
+                        # Even strict propagation must preserve a locally edited file
+                        # and must never recursively delete an unverified tree.
+                        if local_path.is_dir():
+                            protected = any(local_path.iterdir())
                         else:
-                            moved_to = self.move_to_local_trash(
-                                task,
-                                local_path,
-                                silence_path=silence_path,
+                            protected = not binding.local_hash or fingerprint(local_path) != binding.local_hash
+                        if protected:
+                            await self._tombstone_service.mark_status(
+                                tombstone.id, status="cancelled", reason="本地内容尚未确认，保留原文件",
                             )
-                            local_message = f"本地文件已移入回收目录: {moved_to}"
+                            record_event(status, SyncFileEvent(path=str(local_path), status="skipped",
+                                                               message="云端文件已缺失，保留本地修改"), task)
+                            continue
+                        if local_path.is_file():
+                            keep_version(task.id, local_path, local_path, binding.local_hash)
+                        moved_to = self.move_to_local_trash(task, local_path, silence_path=silence_path)
+                        local_message = f"本地文件已移入回收目录: {moved_to}"
                     else:
                         local_message = "本地文件已不存在"
 

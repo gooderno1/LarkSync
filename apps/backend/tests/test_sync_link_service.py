@@ -37,17 +37,13 @@ class BrokenSessionMaker:
 async def test_sync_link_service_handles_db_errors() -> None:
     service = SyncLinkService(session_maker=BrokenSessionMaker())
 
-    item = await service.upsert_link(
-        local_path="/tmp/a.md",
-        cloud_token="token",
-        cloud_type="docx",
-        task_id="task-1",
-        updated_at=1.0,
-    )
-    assert item.local_path == "/tmp/a.md"
-    assert item.cloud_token == "token"
-
-    assert await service.get_by_local_path("/tmp/a.md") is None
+    with pytest.raises(DatabaseError):
+        await service.upsert_link(
+            local_path="/tmp/a.md", cloud_token="token", cloud_type="docx",
+            task_id="task-1", updated_at=1.0,
+        )
+    with pytest.raises(DatabaseError):
+        await service.get_by_local_path("/tmp/a.md")
     assert await service.list_by_task("task-1") == []
     assert await service.list_all() == []
 

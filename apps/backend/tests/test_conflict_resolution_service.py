@@ -1,6 +1,8 @@
 from pathlib import Path
 
 import pytest
+from src.services.file_hash import calculate_file_hash
+from src.services.sync_runner_state import SyncTaskStatus
 
 from src.db.session import get_session_maker, init_db
 from src.services.conflict_resolution_service import (
@@ -14,6 +16,8 @@ from src.services.sync_task_service import SyncTaskItem
 class FakeLink:
     def __init__(self, *, task_id: str) -> None:
         self.task_id = task_id
+        self.cloud_token = "docx123"
+        self.local_hash = "hash-db"
 
 
 class FakeLinkService:
@@ -45,6 +49,7 @@ class FakeRunner:
         self.upload_calls.append((task.id, str(path)))
         if self.fail:
             raise RuntimeError("upload failed")
+        return SyncTaskStatus(task.id, state="success", completed_files=1)
 
     async def run_conflict_download(
         self, task: SyncTaskItem, path: Path, cloud_token: str
@@ -52,6 +57,7 @@ class FakeRunner:
         self.download_calls.append((task.id, str(path), cloud_token))
         if self.fail:
             raise RuntimeError("download failed")
+        return SyncTaskStatus(task.id, state="success", completed_files=1)
 
 
 def _build_task(local_root: Path) -> SyncTaskItem:
@@ -82,7 +88,7 @@ async def test_resolve_use_local_runs_runner_and_marks_conflict_resolved(tmp_pat
     item = await conflict_service.add_conflict(
         local_path=str(local_path),
         cloud_token="docx123",
-        local_hash="hash-local",
+        local_hash=calculate_file_hash(local_path),
         db_hash="hash-db",
         cloud_version=3,
         db_version=1,
@@ -105,7 +111,7 @@ async def test_resolve_use_local_runs_runner_and_marks_conflict_resolved(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_resolve_use_cloud_by_parent_task_path_when_link_missing(tmp_path) -> None:
+async def test_missing_binding_cannot_authorize_by_parent_path(tmp_path) -> None:
     db_url = f"sqlite+aiosqlite:///{(tmp_path / 'test.db').as_posix()}"
     await init_db(db_url)
     conflict_service = ConflictService(session_maker=get_session_maker(db_url))
@@ -117,7 +123,7 @@ async def test_resolve_use_cloud_by_parent_task_path_when_link_missing(tmp_path)
     item = await conflict_service.add_conflict(
         local_path=str(local_path),
         cloud_token="docx123",
-        local_hash="hash-local",
+        local_hash=calculate_file_hash(local_path),
         db_hash="hash-db",
         cloud_version=3,
         db_version=1,
@@ -130,13 +136,10 @@ async def test_resolve_use_cloud_by_parent_task_path_when_link_missing(tmp_path)
         link_service=FakeLinkService(),
     )
 
-    resolved = await resolver.resolve_conflict(item.id, "use_cloud", runner=runner)
-
-    assert resolved is not None
-    assert resolved.resolved is True
-    assert resolved.resolved_action == "use_cloud"
-    assert runner.upload_calls == []
-    assert runner.download_calls == [(task.id, str(local_path), "docx123")]
+    with pytest.raises(ConflictResolutionError):
+        await resolver.resolve_conflict(item.id, "use_cloud", runner=runner)
+    assert not (await conflict_service.get_conflict(item.id)).resolved
+    assert runner.upload_calls == runner.download_calls == []
 
 
 @pytest.mark.asyncio
@@ -151,7 +154,7 @@ async def test_resolve_keeps_conflict_unresolved_when_runner_fails(tmp_path) -> 
     item = await conflict_service.add_conflict(
         local_path=str(local_path),
         cloud_token="docx123",
-        local_hash="hash-local",
+        local_hash=calculate_file_hash(local_path),
         db_hash="hash-db",
         cloud_version=3,
         db_version=1,

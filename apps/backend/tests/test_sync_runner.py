@@ -3,6 +3,8 @@ import os
 import time
 from pathlib import Path
 
+import hashlib
+
 import pytest
 
 from src.core.config import ConfigManager
@@ -1232,6 +1234,7 @@ async def test_runner_redownloads_docx_when_legacy_sheet_placeholder_present(
             cloud_token="doc-legacy",
             cloud_type="docx",
             task_id="task-legacy",
+            local_hash=hashlib.sha256(local_path.read_bytes()).hexdigest(),
             updated_at=float(cloud_mtime),
         )
     ]
@@ -2619,7 +2622,7 @@ async def test_scheduled_upload_filters_paths_with_unchanged_local_signature(
                 cloud_type="docx",
                 task_id="task-fast-filter",
                 updated_at=100.0,
-                local_hash="existing-hash",
+                local_hash=hashlib.sha256(path.read_bytes()).hexdigest(),
                 local_size=stat.st_size,
                 local_mtime=stat.st_mtime,
             )
@@ -3282,7 +3285,9 @@ async def test_process_pending_deletes_records_delete_failed_when_drive_delete_m
     )
     runner = SyncTaskRunner(
         tombstone_service=tombstone_service,
-        link_service=FakeLinkService([]),
+        link_service=FakeLinkService([SyncLinkItem(
+            str(tmp_path / "gone.md"), "doc-need-delete", "docx", "task-del-fail", 1, local_hash="old",
+        )]),
     )
     task = SyncTaskItem(
         id="task-del-fail",
@@ -3343,7 +3348,9 @@ async def test_process_pending_deletes_passes_cloud_type_to_drive_delete(
     drive = DriveWithDelete()
     runner = SyncTaskRunner(
         tombstone_service=tombstone_service,
-        link_service=FakeLinkService([]),
+        link_service=FakeLinkService([SyncLinkItem(
+            str(tmp_path / "gone.md"), "doc-to-delete", "docx", "task-del-ok", 1, local_hash="old",
+        )]),
     )
     task = SyncTaskItem(
         id="task-del-ok",
@@ -3487,7 +3494,7 @@ def test_move_to_local_trash_silences_source_and_trash_target(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_process_pending_deletes_removes_md_mirror_copy(
+async def test_process_pending_deletes_retains_md_mirror_copy(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -3553,7 +3560,9 @@ async def test_process_pending_deletes_removes_md_mirror_copy(
     drive = DriveWithMirror()
     runner = SyncTaskRunner(
         tombstone_service=tombstone_service,
-        link_service=FakeLinkService([]),
+        link_service=FakeLinkService([SyncLinkItem(
+            str(tmp_path / "doc.md"), "doc-main-token", "docx", "task-del-md-mirror", 1, local_hash="old",
+        )]),
     )
     task = SyncTaskItem(
         id="task-del-md-mirror",
@@ -3577,7 +3586,7 @@ async def test_process_pending_deletes_removes_md_mirror_copy(
     )
 
     assert ("doc-main-token", "docx") in drive.deleted
-    assert ("mirror-md-token", "file") in drive.deleted
+    assert ("mirror-md-token", "file") not in drive.deleted
     assert any(item.status == "deleted" for item in status.last_files)
     assert not any(item.status == "delete_failed" for item in status.last_files)
 
@@ -3614,7 +3623,9 @@ async def test_process_pending_deletes_handles_cloud_already_deleted_as_success(
 
     runner = SyncTaskRunner(
         tombstone_service=tombstone_service,
-        link_service=FakeLinkService([]),
+        link_service=FakeLinkService([SyncLinkItem(
+            str(tmp_path / "gone.md"), "doc-deleted", "docx", "task-del-idem", 1, local_hash="old",
+        )]),
     )
     task = SyncTaskItem(
         id="task-del-idem",

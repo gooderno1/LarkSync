@@ -40,46 +40,6 @@ class SyncCloudFolderService:
     def replace_cache(self, cache: dict[tuple[str, str], str]) -> None:
         self._cache = dict(cache)
 
-    async def cleanup_md_mirror_copy(
-        self,
-        *,
-        task: SyncTaskItem,
-        local_path: Path,
-        drive_service: DriveService,
-        supports_md_cloud_mirror: SupportsMdCloudMirror,
-        is_cloud_already_deleted_error: CloudAlreadyDeletedPredicate,
-    ) -> None:
-        if local_path.suffix.lower() != ".md":
-            return
-        if not supports_md_cloud_mirror(drive_service):
-            return
-        delete_file = getattr(drive_service, "delete_file", None)
-        if not callable(delete_file):
-            return
-        mirror_parent = await self.find_md_mirror_parent_no_create(
-            task=task,
-            path=local_path,
-            drive_service=drive_service,
-        )
-        if not mirror_parent:
-            return
-        existing = await self.list_files_all(drive_service, mirror_parent)
-        for item in existing:
-            if item.type != "file" or item.name != local_path.name:
-                continue
-            try:
-                await delete_file(item.token, item.type)
-            except Exception as exc:
-                if is_cloud_already_deleted_error(exc):
-                    continue
-                logger.warning(
-                    "删除云端 MD 镜像失败: task_id={} path={} token={} error={}",
-                    task.id,
-                    local_path,
-                    item.token,
-                    exc,
-                )
-
     async def find_md_mirror_parent_no_create(
         self,
         *,
@@ -282,17 +242,12 @@ class SyncCloudFolderService:
         parent_token: str,
         name: str,
     ) -> str | None:
-        expected_name = (name or "").strip().lower()
-        page_token: str | None = None
-        while True:
-            result = await drive_service.list_files(parent_token, page_token=page_token)
-            for item in result.files:
-                if item.type == "folder" and (item.name or "").strip().lower() == expected_name:
-                    return item.token
-            if not result.has_more or not result.next_page_token:
-                break
-            page_token = result.next_page_token
-        return None
+        expected_name = (name or "").strip().casefold()
+        matches = [item.token for item in await self.list_files_all(drive_service, parent_token)
+                   if item.type == "folder" and (item.name or "").strip().casefold() == expected_name]
+        if len(matches) > 1:
+            raise RuntimeError("存在多个同名子目录，无法确定上传目标")
+        return matches[0] if matches else None
 
     async def list_folder_tokens(
         self, drive_service: DriveService, folder_token: str
@@ -305,12 +260,16 @@ class SyncCloudFolderService:
     ) -> list[DriveFile]:
         files: list[DriveFile] = []
         page_token: str | None = None
+        seen: set[str] = set()
         while True:
             result = await drive_service.list_files(folder_token, page_token=page_token)
             files.extend(result.files)
-            if not result.has_more or not result.next_page_token:
+            if not result.has_more:
                 break
+            if not result.next_page_token or result.next_page_token in seen:
+                raise RuntimeError("目录分页游标缺失或重复，不能确认文件清单")
             page_token = result.next_page_token
+            seen.add(page_token)
         return files
 
     async def find_existing_doc_by_name(

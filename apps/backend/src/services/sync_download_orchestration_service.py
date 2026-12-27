@@ -8,6 +8,7 @@ from typing import Any, Awaitable, Callable, Iterable
 from loguru import logger
 
 from src.core.error_text import describe_exception
+from src.services.docx_revision import read_revision, stamp_revision
 from src.services.bitable_service import BitableService
 from src.services.docx_service import DocxService
 from src.services.drive_service import DriveNode, DriveService
@@ -27,6 +28,7 @@ from src.services.sync_runtime import begin_phase, observe_item, advance_item
 from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import path_supports_direction, task_for_path
 from src.services.transcoder import DocxTranscoder
+from src.services.transfer_guard import fingerprint, install_download, stage_download, LocalChangeError
 
 FlattenFoldersFn = Callable[[DriveNode], Iterable[Any]]
 FlattenFilesFn = Callable[[DriveNode], Iterable[Any]]
@@ -75,6 +77,7 @@ class SyncDownloadOrchestrationService:
     def __init__(
         self,
         *,
+        add_conflict: Callable[..., Awaitable[object]],
         export_extension_map: dict[str, str],
         flatten_folders: FlattenFoldersFn,
         flatten_files: FlattenFilesFn,
@@ -104,6 +107,7 @@ class SyncDownloadOrchestrationService:
         process_pending_deletes: ProcessPendingDeletesFn,
         write_markdown: WriteMarkdownFn,
     ) -> None:
+        self._add_conflict = add_conflict
         self._export_extension_map = export_extension_map
         self._flatten_folders = flatten_folders
         self._flatten_files = flatten_files
@@ -283,7 +287,7 @@ class SyncDownloadOrchestrationService:
         target_path = candidate.target_path
         mtime = candidate.mtime
         forced = bool(force_paths and str(target_path) in force_paths)
-        if (not forced) and self._should_skip_download_for_local_newer(
+        if not persisted and (not forced) and self._should_skip_download_for_local_newer(
             task=task,
             local_path=target_path,
             cloud_mtime=mtime,
@@ -334,9 +338,31 @@ class SyncDownloadOrchestrationService:
             return
 
         try:
+            if not target_path.resolve().is_relative_to(Path(task.local_path).resolve()):
+                raise LocalChangeError("下载目标超出本地同步目录")
+            if persisted and persisted.cloud_token != effective_token:
+                raise LocalChangeError("相同路径对应不同的云端文件，等待核对")
+            baseline = persisted.local_hash if persisted else None
+            before = fingerprint(target_path)
+            explicit = forced and status.trigger_source == "conflict_resolution"
+            if before and baseline and before != baseline and not explicit:
+                cloud_base = persisted.cloud_mtime if persisted.cloud_mtime is not None else persisted.updated_at
+                if mtime > cloud_base or task.sync_mode == "download_only" or forced:
+                    await self._add_conflict(
+                        local_path=str(target_path), cloud_token=effective_token, local_hash=before,
+                        db_hash=baseline, cloud_version=int(mtime * 1000), db_version=int(cloud_base * 1000),
+                    )
+                    event = SyncFileEvent(path=str(target_path), status="conflict", message="已保留本地修改，请核对云端版本")
+                else:
+                    event = SyncFileEvent(path=str(target_path), status="skipped", message="待上传本地修改")
+                status.skipped_files += 1
+                self._record_event(status, event, None)
+                return
+            guard = dict(before=before, baseline=baseline, use_remote=explicit)
             if effective_type in {"docx", "doc"}:
                 await self._download_document_candidate(
                     task=task,
+                    guard=guard,
                     status=status,
                     candidate=candidate,
                     runtime=runtime,
@@ -347,6 +373,7 @@ class SyncDownloadOrchestrationService:
             if effective_type in self._export_extension_map:
                 await self._download_export_candidate(
                     task=task,
+                    guard=guard,
                     status=status,
                     candidate=candidate,
                     runtime=runtime,
@@ -355,6 +382,7 @@ class SyncDownloadOrchestrationService:
             if effective_type == "file":
                 await self._download_file_candidate(
                     task=task,
+                    guard=guard,
                     status=status,
                     candidate=candidate,
                     runtime=runtime,
@@ -398,6 +426,7 @@ class SyncDownloadOrchestrationService:
     async def _download_document_candidate(
         self,
         *,
+        guard: dict,
         task: SyncTaskItem,
         status: SyncTaskStatus,
         candidate: DownloadCandidate,
@@ -410,6 +439,7 @@ class SyncDownloadOrchestrationService:
         target_dir = candidate.target_dir
         target_path = candidate.target_path
         mtime = candidate.mtime
+        revision = await read_revision(runtime.docx_service, effective_token)
         markdown = await self._download_docx(
             effective_token,
             docx_service=runtime.docx_service,
@@ -417,10 +447,14 @@ class SyncDownloadOrchestrationService:
             base_dir=target_dir,
             link_map=link_map,
         )
+        if revision and revision != await read_revision(runtime.docx_service, effective_token):
+            raise RuntimeError("读取期间云文档版本变化，请重新下载")
         self._silence_path(task.id, target_path)
-        self._write_markdown(target_path, markdown, mtime)
-        signature = self._get_local_signature(target_path)
-        cloud_revision = self._build_cloud_revision(effective_token, mtime)
+        with stage_download(target_path) as stage:
+            self._silence_path(task.id, stage)
+            self._write_markdown(stage, markdown, mtime)
+            signature = install_download(task.id, target_path, stage, **guard)
+        cloud_revision = stamp_revision(self._build_cloud_revision(effective_token, mtime), revision)
         resource_signature = self._calculate_local_resource_signature(markdown, target_dir)
         await runtime.link_service.upsert_link(
             local_path=str(target_path),
@@ -450,14 +484,7 @@ class SyncDownloadOrchestrationService:
                 file_path=target_path,
                 user_id_type="open_id",
             )
-        if allow_cloud_writes and self._should_sync_md_cloud_mirror(task):
-            await self._sync_markdown_mirror_copy(
-                task=task,
-                status=status,
-                path=target_path,
-                file_uploader=runtime.file_uploader,
-                drive_service=runtime.drive_service,
-            )
+        # A Docx projection is never evidence of the original Markdown bytes.
         self._silence_path(task.id, target_path)
         status.completed_files += 1
         self._record_event(
@@ -469,6 +496,7 @@ class SyncDownloadOrchestrationService:
     async def _download_export_candidate(
         self,
         *,
+        guard: dict,
         task: SyncTaskItem,
         status: SyncTaskStatus,
         candidate: DownloadCandidate,
@@ -480,17 +508,19 @@ class SyncDownloadOrchestrationService:
         mtime = candidate.mtime
         export_extension = self._export_extension_map[candidate.effective_type]
         self._silence_path(task.id, target_path)
-        await self._download_exported_file(
-            export_task_service=runtime.export_task_service,
-            file_downloader=runtime.file_downloader,
-            file_token=effective_token,
-            file_type=candidate.effective_type,
-            target_path=target_path,
-            mtime=mtime,
-            export_extension=export_extension,
-            export_sub_id=candidate.export_sub_id,
-        )
-        signature = self._get_local_signature(target_path)
+        with stage_download(target_path) as stage:
+            self._silence_path(task.id, stage)
+            await self._download_exported_file(
+                export_task_service=runtime.export_task_service,
+                file_downloader=runtime.file_downloader,
+                file_token=effective_token,
+                file_type=candidate.effective_type,
+                target_path=stage,
+                mtime=mtime,
+                export_extension=export_extension,
+                export_sub_id=candidate.export_sub_id,
+            )
+            signature = install_download(task.id, target_path, stage, **guard)
         await runtime.link_service.upsert_link(
             local_path=str(target_path),
             cloud_token=effective_token,
@@ -515,6 +545,7 @@ class SyncDownloadOrchestrationService:
     async def _download_file_candidate(
         self,
         *,
+        guard: dict,
         task: SyncTaskItem,
         status: SyncTaskStatus,
         candidate: DownloadCandidate,
@@ -526,13 +557,12 @@ class SyncDownloadOrchestrationService:
         target_path = candidate.target_path
         mtime = candidate.mtime
         self._silence_path(task.id, target_path)
-        await runtime.file_downloader.download(
-            file_token=effective_token,
-            file_name=target_path.name,
-            target_dir=target_dir,
-            mtime=mtime,
-        )
-        signature = self._get_local_signature(target_path)
+        with stage_download(target_path) as stage:
+            self._silence_path(task.id, stage)
+            await runtime.file_downloader.download(
+                file_token=effective_token, file_name=stage.name, target_dir=stage.parent, mtime=mtime,
+            )
+            signature = install_download(task.id, target_path, stage, **guard)
         await runtime.link_service.upsert_link(
             local_path=str(target_path),
             cloud_token=effective_token,
