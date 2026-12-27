@@ -58,6 +58,7 @@ class DriveNode(BaseModel):
     name: str
     type: str
     children: list["DriveNode"] = Field(default_factory=list)
+    via_shortcut: bool = False
     parent_token: str | None = None
     url: str | None = None
     created_time: str | None = None
@@ -207,6 +208,7 @@ class DriveService:
         *,
         skip_folder: Callable[[tuple[str, ...]], bool] | None = None,
         _relative_parts: tuple[str, ...] = (),
+        _via_shortcut: bool = False,
         on_file: Callable[[DriveNode, tuple[str, ...]], None] | None = None,
     ) -> DriveNode:
         visited = visited or set()
@@ -215,6 +217,7 @@ class DriveService:
                 token=folder_token,
                 name=name or folder_token,
                 type="folder",
+                via_shortcut=_via_shortcut,
                 parent_token=parent_token,
                 children=[],
             )
@@ -224,6 +227,7 @@ class DriveService:
             token=folder_token,
             name=name or folder_token,
             type="folder",
+            via_shortcut=_via_shortcut,
             parent_token=parent_token,
             children=[],
         )
@@ -237,7 +241,9 @@ class DriveService:
                 child = await self._build_node(
                     item, visited, skip_folder=skip_folder, on_file=on_file,
                     relative_parts=(*_relative_parts, item.name),
+                    via_shortcut=_via_shortcut,
                 )
+                child.via_shortcut = bool(child.via_shortcut or _via_shortcut or item.shortcut_info)
                 if on_file is not None and child.type != "folder":
                     on_file(child, _relative_parts)
                 else:
@@ -255,6 +261,7 @@ class DriveService:
         self, item: DriveFile, visited: set[str], *,
         skip_folder: Callable[[tuple[str, ...]], bool] | None = None,
         relative_parts: tuple[str, ...] = (),
+        via_shortcut: bool = False,
         on_file: Callable[[DriveNode, tuple[str, ...]], None] | None = None,
     ) -> DriveNode:
         if item.type == "shortcut" and item.shortcut_info:
@@ -267,7 +274,7 @@ class DriveService:
                     parent_token=item.parent_token,
                     visited=visited,
                     skip_folder=skip_folder, on_file=on_file,
-                    _relative_parts=relative_parts,
+                    _relative_parts=relative_parts, _via_shortcut=True,
                 )
             return DriveNode(
                 token=target_token,
@@ -288,7 +295,7 @@ class DriveService:
                 parent_token=item.parent_token,
                 visited=visited,
                 skip_folder=skip_folder, on_file=on_file,
-                _relative_parts=relative_parts,
+                _relative_parts=relative_parts, _via_shortcut=via_shortcut,
             )
 
         return DriveNode(

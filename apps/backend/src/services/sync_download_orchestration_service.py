@@ -8,7 +8,7 @@ from typing import Any, Awaitable, Callable, Iterable
 from loguru import logger
 
 from src.core.error_text import describe_exception
-from src.services.docx_revision import read_revision, stamp_revision
+from src.services.docx_revision import parse_revision, read_revision, stamp_revision
 from src.services.bitable_service import BitableService
 from src.services.docx_service import DocxService
 from src.services.drive_service import DriveNode, DriveService
@@ -171,12 +171,15 @@ class SyncDownloadOrchestrationService:
             del folders
             persisted_links = [item async for item in stream_task_links(runtime.link_service, task.id)]
             persisted_by_path = {item.local_path: item for item in persisted_links}
+            manifest.plan_markdown(persisted_links)
+            known_bindings = {link.cloud_token:link for link in persisted_links if link.cloud_type!="folder"}
             link_map: dict[str, Path] = {}
 
             def choose(first: DownloadCandidate, second: DownloadCandidate) -> DownloadCandidate:
                 winners, _ = self._select_download_candidates([first, second], persisted_by_path)
                 return winners[0]
 
+            blocked_count = 0
             for batch in manifest.batches():
                 link_map.update(self._build_link_map(
                     [(node, folder) for _, node, folder in batch], task.local_path,
@@ -184,6 +187,7 @@ class SyncDownloadOrchestrationService:
                 indexed = []
                 for seq, node, folder in batch:
                     candidate = self._build_download_candidate(task, node, folder)
+                    known_cloud_tokens.add(candidate.effective_token)
                     if not self._should_ignore_path(task, candidate.target_path):
                         indexed.append((seq, candidate))
                 enriched = await self._hydrate_export_sub_ids(
@@ -191,9 +195,33 @@ class SyncDownloadOrchestrationService:
                     sheet_service=runtime.sheet_service, bitable_service=runtime.bitable_service,
                 )
                 for (seq, _), item in zip(indexed, enriched, strict=True):
+                    natural = item.target_path
+                    item=manifest.assign(seq,item)
+                    old_binding=known_bindings.get(item.effective_token)
+                    if seq in manifest.blocked or (old_binding and (
+                        Path(old_binding.local_path)!=item.target_path or old_binding.cloud_type!=item.effective_type
+                        or old_binding.via_shortcut!=bool(item.node.shortcut_info or item.node.via_shortcut)
+                        or (old_binding.cloud_parent_token and item.node.parent_token and
+                            old_binding.cloud_parent_token!=item.node.parent_token)
+                    )):
+                        known_cloud_tokens.add(item.effective_token)
+                        link_map.pop(item.effective_token,None)
+                        if path_supports_direction(task,natural,"download") and (
+                            not (selected_paths or selected_cloud_tokens) or self._matches_download_selection(
+                                item,selected_paths=selected_paths,selected_cloud_tokens=selected_cloud_tokens)
+                        ):
+                            blocked_count += 1
+                            status.failed_files+=1
+                            status.last_error="同一云端对象已绑定其他路径，保留原映射，请核对改名或快捷方式"
+                            self._record_event(status,SyncFileEvent(path=str(natural),status="failed",message=status.last_error),None)
+                        continue
+                    if self._should_ignore_path(task,item.target_path):
+                        continue
+                    link_map[item.effective_token]=item.target_path
                     known_cloud_tokens.add(item.effective_token)
                     selected_cloud_paths.add(str(item.target_path))
-                    included = path_supports_direction(task, item.target_path, "download")
+                    included = (path_supports_direction(task, natural, "download")
+                                and path_supports_direction(task, item.target_path, "download"))
                     if included and (selected_paths or selected_cloud_tokens):
                         included = self._matches_download_selection(
                             item, selected_paths=selected_paths,
@@ -211,7 +239,7 @@ class SyncDownloadOrchestrationService:
                     known_cloud_tokens=known_cloud_tokens,
                 )
             del persisted_links, selected_cloud_paths
-            status.total_files = manifest.total
+            status.total_files = manifest.total + blocked_count
             begin_phase("downloading", direction="download", total=status.total_files)
 
             for duplicated in manifest.candidates(duplicates=True):
@@ -279,6 +307,7 @@ class SyncDownloadOrchestrationService:
     ) -> None:
         if not path_supports_direction(task, candidate.target_path, "download"):
             return
+        original_task = task
         task = task_for_path(task, candidate.target_path)
         node = candidate.node
         effective_token = candidate.effective_token
@@ -310,7 +339,12 @@ class SyncDownloadOrchestrationService:
                 target_path.stat().st_mtime,
             )
             return
-        if (not forced) and self._should_skip_download_for_unchanged(
+        check_server = bool(persisted and persisted.cloud_mtime != mtime and (
+            (effective_type in {"docx","doc"} and parse_revision(persisted.cloud_revision)) or
+            (effective_type=="file" and persisted.cloud_mtime is not None and
+             (persisted.cloud_mtime<=0 or persisted.cloud_mtime>mtime))
+        ))
+        if (not forced) and not check_server and not (persisted and persisted.review_pending) and self._should_skip_download_for_unchanged(
             local_path=target_path,
             cloud_mtime=mtime,
             persisted=persisted,
@@ -340,11 +374,40 @@ class SyncDownloadOrchestrationService:
         try:
             if not target_path.resolve().is_relative_to(Path(task.local_path).resolve()):
                 raise LocalChangeError("下载目标超出本地同步目录")
-            if persisted and persisted.cloud_token != effective_token:
+            if persisted and (persisted.cloud_token != effective_token or persisted.cloud_type != effective_type):
                 raise LocalChangeError("相同路径对应不同的云端文件，等待核对")
+            if persisted and persisted.review_pending:
+                await self._verify_legacy(original_task,status,candidate,runtime,persisted,link_map)
+                return
             baseline = persisted.local_hash if persisted else None
             before = fingerprint(target_path)
             explicit = forced and status.trigger_source == "conflict_resolution"
+            if persisted and before and baseline and not explicit and (
+                check_server or (effective_type in {"doc","docx"} and parse_revision(persisted.cloud_revision))
+            ):
+                same=False
+                expected_revision=parse_revision(persisted.cloud_revision)
+                if effective_type in {"doc","docx"} and expected_revision:
+                    live_revision=await read_revision(runtime.docx_service,effective_token)
+                    if not live_revision:
+                        raise LocalChangeError("无法确认云文档修订号，保留原文")
+                    same=live_revision==expected_revision
+                elif effective_type=="file" and hasattr(runtime.file_downloader,"matches_file"):
+                    same=await runtime.file_downloader.matches_file(
+                        effective_token,expected_hash=baseline,expected_size=persisted.local_size)
+                if same:
+                    # Time can change independently of the bytes or Docx revision.
+                    # Never replace the source with the projection of our own upload.
+                    await runtime.link_service.upsert_link(
+                        local_path=str(target_path),task_id=task.id,cloud_token=effective_token,
+                        cloud_type=effective_type,cloud_parent_token=node.parent_token,
+                        cloud_name=node.name,cloud_mtime=mtime,cloud_revision=persisted.cloud_revision,
+                        local_hash=baseline,local_size=persisted.local_size,local_mtime=persisted.local_mtime,
+                    )
+                    status.skipped_files+=1
+                    self._record_event(status,SyncFileEvent(path=str(target_path),status="skipped",
+                                        message="云端版本已确认，保留本地原文"),None)
+                    return
             if before and baseline and before != baseline and not explicit:
                 cloud_base = persisted.cloud_mtime if persisted.cloud_mtime is not None else persisted.updated_at
                 if mtime > cloud_base or task.sync_mode == "download_only" or forced:
@@ -360,15 +423,17 @@ class SyncDownloadOrchestrationService:
                 return
             guard = dict(before=before, baseline=baseline, use_remote=explicit)
             if effective_type in {"docx", "doc"}:
-                await self._download_document_candidate(
-                    task=task,
-                    guard=guard,
-                    status=status,
-                    candidate=candidate,
-                    runtime=runtime,
-                    link_map=link_map,
-                    allow_cloud_writes=allow_cloud_writes,
-                )
+                from src.services.sync_path_mode import resource_scope
+                with resource_scope(original_task):
+                    await self._download_document_candidate(
+                        task=task,
+                        guard=guard,
+                        status=status,
+                        candidate=candidate,
+                        runtime=runtime,
+                        link_map=link_map,
+                        allow_cloud_writes=allow_cloud_writes,
+                    )
                 return
             if effective_type in self._export_extension_map:
                 await self._download_export_candidate(
@@ -423,6 +488,35 @@ class SyncDownloadOrchestrationService:
                 error_message,
             )
 
+    async def _verify_legacy(self, task, status, candidate, runtime, persisted, link_map) -> None:
+        import hashlib
+        from src.services.file_workspace import FileWorkspace
+        from src.services.legacy_documents import LegacyDocuments
+
+        workspace = FileWorkspace(task, runtime.link_service, ignore_hidden=False)
+        row = workspace.row(persisted)
+        if not row or not candidate.node.modified_time:
+            raise RuntimeError("旧映射缺少可核对的云端时间或路径")
+        bound = await workspace.resolve(row.path, row.binding)
+        marker = workspace.protected_storage(bound) / ".review"
+        state = hashlib.sha256(f"{row.binding}:{candidate.mtime}".encode()).hexdigest()
+        verified = False
+        # Differences require an explicit decision. Do not redownload a large document
+        # on each scheduled check. The marker can only defer work, never authorize a write.
+        if not marker.is_file() or marker.read_text("utf-8") != state:
+            report = await LegacyDocuments(workspace,runtime.docx_service,runtime.transcoder).inspect(
+                bound,link_map,action="verify",mtime=candidate.mtime,cloud_name=candidate.node.name,
+            )
+            verified = report.verified
+            if not verified:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(state, encoding="utf-8")
+        status.skipped_files += 1
+        self._record_event(status,SyncFileEvent(
+            path=str(bound.path), status="skipped" if verified else "conflict",
+            message="旧映射内容一致，已核对云文档修订号" if verified else "旧映射存在差异，请在文件与版本中核对",
+        ), None)
+
     async def _download_document_candidate(
         self,
         *,
@@ -463,6 +557,8 @@ class SyncDownloadOrchestrationService:
             task_id=task.id,
             updated_at=mtime,
             cloud_parent_token=node.parent_token,
+            cloud_name=node.name,
+            via_shortcut=bool(getattr(node,"shortcut_info",None) or getattr(node,"via_shortcut",False)),
             local_hash=signature[0] if signature else None,
             local_size=signature[1] if signature else None,
             local_mtime=signature[2] if signature else None,
@@ -528,6 +624,8 @@ class SyncDownloadOrchestrationService:
             task_id=task.id,
             updated_at=mtime,
             cloud_parent_token=node.parent_token,
+            cloud_name=node.name,
+            via_shortcut=bool(getattr(node,"shortcut_info",None) or getattr(node,"via_shortcut",False)),
             local_hash=signature[0] if signature else None,
             local_size=signature[1] if signature else None,
             local_mtime=signature[2] if signature else None,
@@ -570,6 +668,8 @@ class SyncDownloadOrchestrationService:
             task_id=task.id,
             updated_at=mtime,
             cloud_parent_token=node.parent_token,
+            cloud_name=node.name,
+            via_shortcut=bool(getattr(node,"shortcut_info",None) or getattr(node,"via_shortcut",False)),
             local_hash=signature[0] if signature else None,
             local_size=signature[1] if signature else None,
             local_mtime=signature[2] if signature else None,

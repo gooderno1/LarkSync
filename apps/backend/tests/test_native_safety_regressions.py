@@ -337,8 +337,10 @@ async def test_unchanged_body_changed_resource_not_recorded_without_update(tmp_p
     task = make_task(tmp_path)
     task.update_mode = "auto"
     status = SyncTaskStatus("sync")
-    await runner._upload_markdown(task, status, p, doc, FakeFileUploader(), FakeDriveService([]), None)
-    assert doc.replace_calls or doc.inserted_blocks or not status.completed_files
+    with pytest.raises(RuntimeError,match="未取得新修订"):
+        await runner._upload_markdown(task, status, p, doc, FakeFileUploader(), FakeDriveService([]), None)
+    assert (doc.replace_calls or doc.inserted_blocks) and not status.completed_files
+    assert links.links[str(p)].cloud_revision=="doc@1|r=10"
 
 
 async def test_wrong_first_mirror_receipt_not_adopted(tmp_path):

@@ -3126,6 +3126,9 @@ async def test_process_pending_deletes_deletes_cloud_folder_and_cleans_descendan
     )
 
     class DriveWithDelete(FakeDriveService):
+        async def list_files(self, folder_token, **kwargs):
+            return DriveFileList(files=[DriveFile(token="fld-to-delete",type="folder",name=folder_path.name)])
+
         def __init__(self) -> None:
             super().__init__(DriveNode(token="root", name="root", type="folder"))
             self.deleted: list[tuple[str, str | None]] = []
@@ -3338,6 +3341,9 @@ async def test_process_pending_deletes_passes_cloud_type_to_drive_delete(
     )
 
     class DriveWithDelete(FakeDriveService):
+        async def list_files(self, folder_token, **kwargs):
+            return DriveFileList(files=[DriveFile(token="doc-to-delete",type="docx",name="gone")])
+
         def __init__(self) -> None:
             super().__init__(DriveNode(token="root", name="root", type="folder"))
             self.deleted: list[tuple[str, str | None]] = []
@@ -3531,6 +3537,7 @@ async def test_process_pending_deletes_retains_md_mirror_copy(
             if folder_token == "root-token":
                 return DriveFileList(
                     files=[
+                        DriveFile(token="doc-main-token",name="doc",type="docx"),
                         DriveFile(
                             token="mirror-root-token",
                             name="_LarkSync_MD_Mirror",
@@ -3613,6 +3620,9 @@ async def test_process_pending_deletes_handles_cloud_already_deleted_as_success(
     )
 
     class DriveAlreadyDeleted(FakeDriveService):
+        async def list_files(self, folder_token, **kwargs):
+            return DriveFileList(files=[DriveFile(token="doc-deleted",name="gone",type="docx")])
+
         def __init__(self) -> None:
             super().__init__(DriveNode(token="root", name="root", type="folder"))
 

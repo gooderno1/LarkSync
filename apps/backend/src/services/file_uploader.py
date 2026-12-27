@@ -48,8 +48,16 @@ class FileUploader:
         self, file_path: Path, parent_node: str, *, existing_token: str | None = None,
         expected_hash: str | None = None, expected_size: int | None = None,
         use_local: bool = False,
+        remote_name: str | None = None,
+        before_commit: Callable[[], Awaitable[None]] | None = None,
     ) -> UploadResult:
         """Publish immutable bytes. A name match never authorizes an overwrite."""
+        if before_commit is not None:
+            scoped=FileUploader(self._client,self._base_url,self._simple_upload_limit,self._session_maker,
+                                before_commit=before_commit)
+            return await scoped.publish_snapshot(file_path,parent_node,existing_token=existing_token,
+                        expected_hash=expected_hash,expected_size=expected_size,use_local=use_local,
+                        remote_name=remote_name)
         reader = FileDownloader(client=self._client, base_url=self._base_url)
         local_hash = calculate_file_hash(file_path)
         size = file_path.stat().st_size
@@ -61,7 +69,8 @@ class FileUploader:
                     # The prior write may already have reached Drive.
                     return UploadResult(existing_token, local_hash)
                 raise FileUploadError("云端内容已变化或缺少基线，未覆盖，需核对版本")
-        result = await self.upload_file(file_path, parent_node, record_db=False, existing_token=existing_token)
+        result = await self.upload_file(file_path, parent_node, record_db=False, existing_token=existing_token,
+                                       **({'remote_name':remote_name} if remote_name else {}))
         if existing_token and (result.file_token != existing_token or not result.version):
             raise FileUploadError("云端身份变化或缺少版本回执，需核对上传结果")
         if not await reader.matches_file(result.file_token, expected_hash=local_hash, expected_size=size):
@@ -75,6 +84,7 @@ class FileUploader:
         parent_type: str = "explorer",
         record_db: bool = True,
         existing_token: str | None = None,
+        remote_name: str | None = None,
     ) -> UploadResult:
         path = Path(file_path)
         if not path.exists():
@@ -84,9 +94,9 @@ class FileUploader:
             raise FileUploadError("文件大小不能为空")
 
         if file_size <= self._simple_upload_limit:
-            receipt = await self._upload_all(path, parent_node, parent_type, existing_token)
+            receipt = await self._upload_all(path, parent_node, parent_type, existing_token, remote_name)
         else:
-            receipt = await self._upload_multipart(path, parent_node, parent_type, existing_token)
+            receipt = await self._upload_multipart(path, parent_node, parent_type, existing_token, remote_name)
 
         file_token = str(receipt["file_token"])
         version = receipt.get("version") or receipt.get("data_version")
@@ -102,11 +112,11 @@ class FileUploader:
         return UploadResult(file_token, file_hash, str(version) if version else None)
 
     async def _upload_all(
-        self, path: Path, parent_node: str, parent_type: str, existing_token: str | None = None
+        self, path: Path, parent_node: str, parent_type: str, existing_token: str | None = None, remote_name: str | None = None
     ) -> dict[str, Any]:
         file_bytes = path.read_bytes()
         data = {
-            "file_name": path.name,
+            "file_name": remote_name or path.name,
             "parent_type": parent_type,
             "parent_node": parent_node,
             "size": str(len(file_bytes)),
@@ -114,7 +124,7 @@ class FileUploader:
         }
         if existing_token:
             data["file_token"] = existing_token
-        files = {"file": (path.name, file_bytes)}
+        files = {"file": (remote_name or path.name, file_bytes)}
         if self._before_commit:
             await self._before_commit()
         response = await self._request_json(
@@ -129,10 +139,10 @@ class FileUploader:
         return data
 
     async def _upload_multipart(
-        self, path: Path, parent_node: str, parent_type: str, existing_token: str | None = None
+        self, path: Path, parent_node: str, parent_type: str, existing_token: str | None = None, remote_name: str | None = None
     ) -> dict[str, Any]:
         prepare_payload = {
-            "file_name": path.name,
+            "file_name": remote_name or path.name,
             "parent_type": parent_type,
             "parent_node": parent_node,
             "size": path.stat().st_size,
@@ -167,7 +177,7 @@ class FileUploader:
                     "size": len(chunk),
                     "checksum": self._adler32(chunk),
                 }
-                files = {"file": (path.name, chunk)}
+                files = {"file": (remote_name or path.name, chunk)}
                 await self._request_json(
                     "POST",
                     f"{self._base_url}/open-apis/drive/v1/files/upload_part",

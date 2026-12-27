@@ -60,3 +60,28 @@ describe("文件工作区", () => {
     expect(screen.queryByText("恢复到原文件")).toBeNull();
   });
 });
+
+it("旧文档先核对差异，只提供同步方向允许的选择", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    const req = JSON.parse(String(options.body || "{}"));
+    calls.push(req.action || url);
+    const result = url.endsWith("/review") ? {
+      current_hash: before, selected_hash: after, resources: 0, resources_match: true,
+      proof: binding, can_download: true, can_upload: false, diff: "-online\n+offline",
+      saved_path: req.action ? "saved/legacy.md" : undefined, verified: false,
+    } : url.endsWith("/versions") ? {remote:[],local:[],can_restore:false} :
+      {items:[{path:"legacy.md",kind:"docx",binding,review_pending:true}]};
+    return new Response(JSON.stringify(result));
+  });
+  render(<QueryClientProvider client={new QueryClient()}><FileWorkspace accountId="account" taskId="task" onClose={vi.fn()} /><ConfirmDialogProvider /></QueryClientProvider>);
+  fireEvent.click(await screen.findByText("legacy.md"));
+  fireEvent.click(await screen.findByRole("button",{name:"核对旧映射"}));
+  await screen.findByText(/-online/);
+  expect(screen.queryByText("以本地为准")).toBeNull();
+  expect(screen.getByText("采用飞书内容")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:"另存对照稿"}));
+  await screen.findByText(/saved\/legacy.md/);
+  expect(calls.includes("copy")).toBe(true);
+  expect(calls.includes("cloud")).toBe(false);
+});

@@ -1,4 +1,5 @@
 """单次下载的临时清单。分页释放节点，跨页仍按原优先级和顺序处理。"""
+
 from __future__ import annotations
 
 import sqlite3
@@ -7,8 +8,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from src.services.drive_service import DriveNode
+from src.services.markdown_identity import MarkdownEntry, plan_paths
 from src.services.path_sanitizer import sanitize_path_segment
 from src.services.sync_download_support_service import DownloadCandidate
+from src.services.sync_link_service import SyncLinkItem
 
 MIRROR_FOLDER_NAME = "_LarkSync_MD_Mirror"
 
@@ -23,6 +26,9 @@ class DownloadManifest:
             CREATE TABLE files (seq INTEGER PRIMARY KEY, node TEXT NOT NULL, directory TEXT NOT NULL);
         """)
         self._sub_ids: dict[int, str] = {}
+        self._markdown: dict[int, MarkdownEntry] = {}
+        self._targets: dict[int, Path] = {}
+        self.blocked: set[int] = set()
         self._winners: dict[str, int] = {}
         self._duplicates: list[int] = []
         self._excluded: set[int] = set()
@@ -38,9 +44,46 @@ class DownloadManifest:
 
     def add(self, node: DriveNode, directory: Path) -> None:
         self.count += 1
-        self._db.execute("INSERT INTO files VALUES(?,?,?)", (
-            self.count, node.model_dump_json(exclude={"children"}, exclude_none=True), str(directory),
-        ))
+        if (
+            node.type in {"doc", "docx", "shortcut"}
+            or node.shortcut_info
+            or node.name.casefold().endswith(".md")
+        ):
+            item = self._build(node, directory)
+            if item.target_path.suffix.casefold() == ".md":
+                self._markdown[self.count] = MarkdownEntry(
+                    item.effective_token,
+                    item.effective_type,
+                    node.name,
+                    item.target_path,
+                    bool(node.shortcut_info or node.via_shortcut),
+                )
+        self._db.execute(
+            "INSERT INTO files VALUES(?,?,?)",
+            (
+                self.count,
+                node.model_dump_json(exclude={"children"}, exclude_none=True),
+                str(directory),
+            ),
+        )
+
+    def plan_markdown(self, links: list[SyncLinkItem]) -> None:
+        self._targets = plan_paths(self._markdown, links)
+        established: dict[str, set[Path]] = {}
+        for link in links:
+            established.setdefault(link.cloud_token, set()).add(Path(link.local_path))
+        chosen: set[str] = set()
+        for seq, item in sorted(self._markdown.items(), key=lambda pair: pair[1].shortcut):
+            known = established.get(item.token)
+            if (known and self._targets[seq] not in known) or item.token in chosen:
+                self.blocked.add(seq)
+            else:
+                chosen.add(item.token)
+        self._markdown.clear()
+
+    def assign(self, seq: int, item: DownloadCandidate) -> DownloadCandidate:
+        path = self._targets.get(seq)
+        return replace(item, target_path=path) if path and path != item.target_path else item
 
     def batches(self) -> Iterator[list[tuple[int, DriveNode, Path]]]:
         rows = self._db.execute("SELECT seq,node,directory FROM files ORDER BY seq")
@@ -49,13 +92,16 @@ class DownloadManifest:
 
     def _load(self, seq: int) -> DownloadCandidate:
         raw, path = self._db.execute("SELECT node,directory FROM files WHERE seq=?", (seq,)).fetchone()
-        candidate = self._build(DriveNode.model_validate_json(raw), Path(path))
+        candidate = self.assign(seq, self._build(DriveNode.model_validate_json(raw), Path(path)))
         if seq in self._sub_ids:
             return replace(candidate, export_sub_id=self._sub_ids[seq])
         return candidate
 
     def consider(
-        self, seq: int, item: DownloadCandidate, included: bool,
+        self,
+        seq: int,
+        item: DownloadCandidate,
+        included: bool,
         choose: Callable[[DownloadCandidate, DownloadCandidate], DownloadCandidate],
     ) -> None:
         # 方向和手动选择仅限制最终执行范围，不能先过滤再决定同名胜者。

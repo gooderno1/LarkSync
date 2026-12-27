@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, nullcontext
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
@@ -17,6 +18,8 @@ from src.services.file_versions import (
     VersionPage,
 )
 from src.services.file_workspace import FileWorkspace, Selection, WorkspaceError
+from src.services.legacy_documents import Decision, LegacyDocuments, Review
+from src.services.sync_link_service import stream_task_links
 from src.services.transfer_guard import LocalChangeError
 
 router = APIRouter(prefix="/sync/tasks/{task_id}/files", tags=["files"])
@@ -87,9 +90,10 @@ async def search(
     q: str = Query("", max_length=512),
     offset: int = Query(0, ge=0),
     limit: int = Query(30, ge=1, le=100),
+    pending: bool = Query(False),
 ):
     async with workspace(task_id) as ws:
-        return await ws.search(q, offset, limit)
+        return await ws.search(q, offset, limit, pending=pending)
 
 
 @router.post("/versions")
@@ -114,3 +118,53 @@ async def copy_version(task_id: str, req: CopyRequest) -> dict[str, str]:
 async def restore_version(task_id: str, req: RestoreRequest) -> dict[str, str]:
     async with versions(task_id, req, writing=True) as (svc, selected):
         return {"version": await svc.restore(selected, req.choice, req.current_hash, req.selected_hash)}
+
+
+class LegacyRequest(Selection):
+    action: Decision | None = None
+    proof: Digest | None = None
+
+
+@router.post("/review")
+async def review_document(task_id: str, req: LegacyRequest) -> Review:
+    async with workspace(
+        task_id,
+        writing=req.action in {"cloud", "local", "verify"},
+        exclusive=req.action is not None,
+        recovery=True,
+    ) as ws:
+        bound = await ws.resolve(req.path, req.binding)
+        runtime = sync.runner._resolve_download_runtime_services()
+        try:
+            _, member = await ws.member(runtime.drive_service, bound)
+            if not member.modified_time or not member.modified_time.isdecimal():
+                raise WorkspaceError("飞书未提供有效的更新时间")
+            mtime = float(member.modified_time)
+            while mtime >= 1e11:
+                mtime /= 1000
+
+            async def validate():
+                _, fresh = await ws.member(runtime.drive_service, bound)
+                if (fresh.modified_time, fresh.name) != (member.modified_time, member.name):
+                    raise WorkspaceError("云端已发生变化，请重新核对")
+
+            mapping = {
+                link.cloud_token: Path(link.local_path)
+                async for link in stream_task_links(ws.links, task_id)
+                if ws.row(link)
+            }
+            report = await LegacyDocuments(ws, runtime.docx_service, runtime.transcoder).inspect(
+                bound,
+                mapping,
+                action=req.action,
+                proof=req.proof,
+                mtime=mtime,
+                cloud_name=member.name,
+                check_member=validate,
+            )
+            if report.verified and req.action == "local":
+                sync.runner.queue_local_change(task_id, bound.path)
+            return report
+        finally:
+            for service in runtime.owned_services:
+                await service.close()

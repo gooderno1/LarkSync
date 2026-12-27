@@ -4,13 +4,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from test_native_safety import digest, make_task
+from test_sync_runner_upload_new_doc import FakeLinkService, FakeMirrorDriveService
+
 from src.api.sync_task_models import SyncTaskCreateRequest
 from src.services.file_uploader import UploadResult
 from src.services.sync_link_service import SyncLinkItem
 from src.services.sync_runner import SyncTaskRunner
 from src.services.sync_runner_state import SyncTaskStatus
-from test_native_safety import digest, make_task
-from test_sync_runner_upload_new_doc import FakeLinkService, FakeMirrorDriveService
 
 
 def test_native_md_is_default_for_new_request_and_model(tmp_path):
@@ -47,6 +48,11 @@ async def test_new_local_md_is_always_binary_round_trip(tmp_path, mode, original
         assert snapshot.name == path.name and parent == "folder"
         assert kwargs["existing_token"] == (None if not stored else "raw")
         stored.append(snapshot.read_bytes())
+        from src.services.drive_service import DriveFile, DriveFileList
+
+        drive.list_files = AsyncMock(
+            return_value=DriveFileList(files=[DriveFile(name=path.name, type="file", token="raw")])
+        )
         return UploadResult("raw", digest(stored[-1]), str(len(stored)))
 
     upload = SimpleNamespace(publish_snapshot=publish)
@@ -72,7 +78,7 @@ async def test_new_local_md_is_always_binary_round_trip(tmp_path, mode, original
             target_dir=work,
             target_path=path,
             mtime=1000,
-            node=SimpleNamespace(parent_token="folder"),
+            node=SimpleNamespace(parent_token="folder", name=path.name),
             effective_type="file",
             effective_token="raw",
         ),
@@ -111,7 +117,14 @@ async def test_native_mode_keeps_verified_docx_binding(tmp_path, monkeypatch):
     runner._rebuild_block_state = AsyncMock()
     runner._fetch_linked_cloud_mtime = AsyncMock(return_value=10)
     runner._resolve_cloud_parent = AsyncMock(return_value="folder")
-    doc = SimpleNamespace(read_revision=AsyncMock(return_value=2), replace_document_content=AsyncMock())
+    from src.services.docx_revision import active_write
+
+    async def replace(*args, **kwargs):
+        active_write().advance({"data": {"document_revision_id": 3}})
+
+    doc = SimpleNamespace(
+        read_revision=AsyncMock(side_effect=[2, 3]), replace_document_content=AsyncMock(side_effect=replace)
+    )
     uploader = SimpleNamespace(publish_snapshot=AsyncMock())
     status = SyncTaskStatus("sync")
     await runner._upload_path(task, status, path, doc, uploader, FakeMirrorDriveService(), None)
@@ -119,6 +132,7 @@ async def test_native_mode_keeps_verified_docx_binding(tmp_path, monkeypatch):
         "doc", "new", base_path=tmp_path.as_posix(), update_mode="full"
     )
     assert status.completed_files == 1 and links.links[str(path)].cloud_type == "docx"
+    assert links.links[str(path)].cloud_revision.endswith("|r=3")
     uploader.publish_snapshot.assert_not_awaited()
 
 

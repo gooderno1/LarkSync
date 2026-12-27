@@ -202,7 +202,19 @@ class SyncPathUploadService:
             )
             return
 
-        if drive_service:
+        from src.services.file_workspace import confirmed_member
+        from src.services.markdown_identity import direction_allowed
+
+        async def recheck() -> None:
+            if not drive_service or not link:
+                raise RuntimeError("无法确认已绑定的云端文件")
+            await confirmed_member(task,link,drive_service)
+
+        if link:
+            if not drive_service or not direction_allowed(task,link,"upload") or link.review_pending:
+                raise RuntimeError("当前路径或历史状态不允许更新云端原件")
+            parent_token,member = await confirmed_member(task,link,drive_service)
+        elif drive_service:
             parent_token = await self._resolve_cloud_parent(task, path, drive_service)
         else:
             parent_token = task.cloud_folder_token
@@ -219,6 +231,7 @@ class SyncPathUploadService:
             source_for(path), parent_token, existing_token=link.cloud_token if link else None,
             expected_hash=link.local_hash if link else None, expected_size=link.local_size if link else None,
             use_local=force and status.trigger_source == "conflict_resolution",
+            **({"remote_name":member.name,"before_commit":recheck} if link else {}),
         )
         synced_at = time.time()
         await self._link_service.upsert_link(
@@ -232,7 +245,8 @@ class SyncPathUploadService:
             local_size=file_size,
             local_mtime=file_mtime,
             cloud_revision=result.version or self._build_cloud_revision(result.file_token, synced_at),
-            cloud_mtime=synced_at,
+            cloud_name=member.name if link else path.name,
+            cloud_mtime=0.0,  # Local completion time is not a server watermark.
         )
         guard.finish()
         status.completed_files += 1

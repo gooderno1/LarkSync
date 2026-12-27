@@ -110,6 +110,14 @@ class SyncMarkdownUploadService:
         link = await self._link_service.get_by_local_path(str(path))
         if link and link.task_id != task.id:
             raise RuntimeError("此路径属于其他任务，未覆盖")
+        if link and link.review_pending:
+            raise RuntimeError("旧文档尚未核对，请在任务详情的「文件与版本」中核对")
+        if link and link.cloud_type not in {"doc","docx","file"}:
+            raise RuntimeError("已绑定的云端类型与 Markdown 不兼容")
+        if link:
+            from src.services.markdown_identity import direction_allowed
+            if not direction_allowed(task,link,"upload"):
+                raise RuntimeError("原始名称或当前路径不允许上传")
         # A filename extension never authorizes creation of an online document.
         # Historical mirror settings only apply to already bound online documents.
         if (link and link.cloud_type == "file") or (not link and not create_document):
@@ -185,6 +193,13 @@ class SyncMarkdownUploadService:
         if (not imported_doc and not explicit and callable(getattr(docx_service, "read_revision", None))
                 and parse_revision(link.cloud_revision) is None):
             raise RuntimeError("历史映射尚未验证云文档版本，未授权覆盖，请先核对双方内容")
+        if (not imported_doc and not explicit and parse_revision(link.cloud_revision)
+                and link.resource_sync_revision==link.cloud_revision and link.local_hash==file_hash
+                and link.local_resource_signature==resource_signature):
+            status.skipped_files+=1
+            self._record_event(status,SyncFileEvent(path=str(path),status="skipped",
+                message="修订、原文和引用均已核对，无需重新转换"),task)
+            return
         local_images_repaired = self._has_local_image_revision(link.cloud_revision)
         table_render_repaired = self._has_markdown_table_render_revision(
             link.cloud_revision
@@ -270,6 +285,7 @@ class SyncMarkdownUploadService:
         markdown_tables_rendered = False
         baseline = None if force and status.trigger_source == "conflict_resolution" else link.cloud_revision
         async with lock, write_session(docx_service, link.cloud_token, baseline, task=task) as document:
+            initial_revision=document.revision
             logger.info(
                 "上传文档: task_id={} path={} token={}",
                 task.id,
@@ -341,6 +357,8 @@ class SyncMarkdownUploadService:
 
         if resource_signature != self._calculate_local_resource_signature(markdown, base_path):
             raise RuntimeError("上传期间引用资源发生变化，未确认同步")
+        if not imported_doc and initial_revision and document.revision==initial_revision:
+            raise RuntimeError("在线文档未取得新修订回执，保留待上传状态")
         synced_at = link.updated_at if imported_doc and not (resource_signature or has_uploadable_images or table_render_repair_required) else time.time()
         cloud_revision = self._build_cloud_revision(
             link.cloud_token,

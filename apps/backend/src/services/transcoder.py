@@ -157,6 +157,9 @@ class DocxTranscoder:
 
     async def _save_resource(self, resource: _Resource, base: Path | None, is_image: bool) -> Path:
         target = resource.path
+        from src.services.sync_path_mode import allows_resource_download
+        if not allows_resource_download(target):
+            raise RuntimeError("附件目录受同步规则保护，已停止下载")
         if not target.resolve().is_relative_to((base or self._assets_root).resolve()):
             raise RuntimeError("附件目标在文档目录之外")
         with stage_download(target) as stage:
@@ -184,6 +187,8 @@ class DocxTranscoder:
             current = fingerprint(target)
             if current and current != digest:
                 target = target.with_name(f"{target.stem[:100]}-{digest[:16]}{target.suffix}")
+                if not allows_resource_download(target):
+                    raise RuntimeError("同名资源的备用路径受同步规则保护")
                 current = fingerprint(target)
             if current != digest:
                 install_download("asset", target, stage, None, baseline=None)

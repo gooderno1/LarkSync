@@ -9,7 +9,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.db.models import SyncLink
+from src.db.models import SyncLink, SyncBlockState
 from src.db.session import get_session_maker
 from src.core.account_context import current_account_id
 from src.db.models import LEGACY_ACCOUNT_ID
@@ -32,6 +32,9 @@ class SyncLinkItem:
     resource_sync_revision: str | None = None
     placeholder_refresh_revision: str | None = None
     account_id: str = LEGACY_ACCOUNT_ID
+    cloud_name: str | None = None
+    review_pending: bool = False
+    via_shortcut: bool = False
 
 
 async def stream_task_links(service: SyncLinkService, task_id: str) -> AsyncIterator[SyncLinkItem]:
@@ -81,6 +84,9 @@ class SyncLinkService:
         local_resource_signature: str | None = None,
         resource_sync_revision: str | None = None,
         placeholder_refresh_revision: str | None = None,
+        cloud_name: str | None = None,
+        review_pending: bool | None = None,
+        via_shortcut: bool | None = None,
     ) -> SyncLinkItem:
         session_maker = self._session_maker or get_session_maker()
         updated_at = updated_at if updated_at is not None else time.time()
@@ -89,6 +95,21 @@ class SyncLinkService:
                 account_id = self._account_id()
                 record = await session.get(SyncLink, (account_id, local_path))
                 if record:
+                    if record.review_pending and (record.cloud_token != cloud_token or record.cloud_type != cloud_type):
+                        raise RuntimeError("历史映射尚未核对，拒绝更换已绑定对象")
+                    if cloud_name is not None or record.cloud_token != cloud_token:
+                        record.cloud_name = cloud_name
+                    if via_shortcut is not None:
+                        record.via_shortcut = via_shortcut
+                    if record.review_pending and review_pending is False:
+                        # Never allow pre-upgrade local block hashes to acknowledge a write.
+                        await session.execute(delete(SyncBlockState).where(
+                            SyncBlockState.account_id==account_id,
+                            SyncBlockState.local_path==local_path,
+                            SyncBlockState.cloud_token==cloud_token,
+                        ))
+                    if review_pending is not None:
+                        record.review_pending = review_pending
                     record.cloud_token = cloud_token
                     record.cloud_type = cloud_type
                     record.task_id = task_id
@@ -105,7 +126,7 @@ class SyncLinkService:
                         record.cloud_revision = cloud_revision
                     if cloud_mtime is not None:
                         record.cloud_mtime = cloud_mtime
-                    if local_resource_signature is not None:
+                    if local_resource_signature is not None or resource_sync_revision is not None:
                         record.local_resource_signature = local_resource_signature
                     if resource_sync_revision is not None:
                         record.resource_sync_revision = resource_sync_revision
@@ -129,8 +150,14 @@ class SyncLinkService:
                             local_resource_signature=local_resource_signature,
                             resource_sync_revision=resource_sync_revision,
                             placeholder_refresh_revision=placeholder_refresh_revision,
+                            cloud_name=cloud_name,
+                            review_pending=bool(review_pending),
+                            via_shortcut=bool(via_shortcut),
                         )
                     )
+                if record:
+                    cloud_name, review_pending = record.cloud_name, record.review_pending
+                    via_shortcut = record.via_shortcut
                 await session.commit()
         except SQLAlchemyError:
             logger.exception("同步映射写入失败，未确认同步: {}", local_path)
@@ -151,6 +178,9 @@ class SyncLinkService:
             local_resource_signature=local_resource_signature,
             resource_sync_revision=resource_sync_revision,
             placeholder_refresh_revision=placeholder_refresh_revision,
+            cloud_name=cloud_name,
+            review_pending=bool(review_pending),
+            via_shortcut=bool(via_shortcut),
         )
 
     async def get_by_local_path(self, local_path: str) -> SyncLinkItem | None:
@@ -272,6 +302,9 @@ class SyncLinkService:
             local_resource_signature=record.local_resource_signature,
             resource_sync_revision=record.resource_sync_revision,
             placeholder_refresh_revision=record.placeholder_refresh_revision,
+            cloud_name=record.cloud_name,
+            review_pending=record.review_pending,
+            via_shortcut=record.via_shortcut,
         )
 
 

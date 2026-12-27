@@ -37,6 +37,8 @@ class Selection(BaseModel):
 
 class FileRow(Selection):
     kind: str
+    review_pending: bool = False
+    via_shortcut: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,11 +123,16 @@ class FileWorkspace:
         ):
             return None
         path = Path(link.local_path)
-        if should_ignore_sync_path(
-            task_root=self.root,
-            path=path,
-            ignored_subpaths=self.task.ignored_subpaths,
-            ignore_hidden_cache_paths=self.ignore_hidden,
+        from src.services.markdown_identity import natural_path
+
+        if any(
+            should_ignore_sync_path(
+                task_root=self.root,
+                path=target,
+                ignored_subpaths=self.task.ignored_subpaths,
+                ignore_hidden_cache_paths=self.ignore_hidden,
+            )
+            for target in {path, natural_path(path, link.cloud_type, link.cloud_name)}
         ):
             return None
         relative = path.relative_to(self.root).as_posix()
@@ -139,16 +146,25 @@ class FileWorkspace:
                 link.cloud_type,
                 link.cloud_token,
                 link.cloud_parent_token or "",
+                link.cloud_name or "",
+                str(link.review_pending),
+                str(link.via_shortcut),
             ]
         )
         return FileRow(
-            path=relative, binding=hashlib.sha256(identity.encode()).hexdigest(), kind=link.cloud_type
+            path=relative,
+            binding=hashlib.sha256(identity.encode()).hexdigest(),
+            kind=link.cloud_type,
+            review_pending=link.review_pending,
+            via_shortcut=link.via_shortcut,
         )
 
-    async def search(self, query: str, offset: int, limit: int) -> dict:
+    async def search(self, query: str, offset: int, limit: int, *, pending: bool = False) -> dict:
         rows = []
         index = 0
         async for link in stream_task_links(self.links, self.task.id):
+            if pending and not link.review_pending:
+                continue
             if query.casefold() not in link.local_path.casefold():
                 continue
             row = self.row(link)
@@ -170,9 +186,15 @@ class FileWorkspace:
         return BoundFile(path, relative, binding, link)
 
     async def confirm_member(self, drive: DriveService, bound: BoundFile) -> str:
+        parent, _ = await self.member(drive, bound)
+        return parent
+
+    async def member(self, drive: DriveService, bound: BoundFile) -> tuple[str, DriveFile]:
         """Rewalk from the allowed root. A stale link alone cannot authorize writes."""
         from src.services.path_sanitizer import sanitize_filename
 
+        if bound.link.via_shortcut:
+            raise WorkspaceError("快捷方式只允许读取，不能更新或删除其指向的对象")
         parent = self.task.cloud_folder_token
         for name in bound.relative.split("/")[:-1]:
             matches = [
@@ -185,16 +207,24 @@ class FileWorkspace:
             parent = matches[0]
         if bound.link.cloud_parent_token and parent != bound.link.cloud_parent_token:
             raise WorkspaceError("映射的云端父目录已改变，请重新同步")
+        from src.services.markdown_identity import natural_path
+
         members = await cloud_children(drive, parent)
-        if not any(
-            item.token == bound.link.cloud_token
+        found = [
+            item
+            for item in members
+            if item.token == bound.link.cloud_token
             and item.type == bound.link.cloud_type
             and (not item.parent_token or item.parent_token == parent)
-            and (item.type != "file" or sanitize_filename(item.name) == bound.path.name)
-            for item in members
-        ):
-            raise WorkspaceError("对象已移动或不在任务目录内，未写入")
-        return parent
+            and (
+                item.name == bound.link.cloud_name
+                if bound.link.cloud_name
+                else natural_path(bound.path, item.type, item.name) == bound.path
+            )
+        ]
+        if len(found) != 1:
+            raise WorkspaceError("对象已改名、移动或不在任务目录内，未写入")
+        return parent, found[0]
 
     def protected_storage(self, bound: BoundFile) -> Path:
         root = history_dir(self.task.id, bound.path)
@@ -211,3 +241,15 @@ class FileWorkspace:
         root = self.protected_storage(bound) / "recovered"
         root.mkdir(parents=True, exist_ok=True)
         return Path(tempfile.mkdtemp(prefix="restore-", dir=root))
+
+
+async def confirmed_member(
+    task: SyncTaskItem, link: SyncLinkItem, drive: DriveService
+) -> tuple[str, DriveFile]:
+    """Check live membership for an existing binding without creating a missing parent."""
+    workspace = FileWorkspace(task, SyncLinkService(), ignore_hidden=False)
+    if link.account_id != task.account_id or link.task_id != task.id:
+        raise WorkspaceError("文件不属于当前账号或任务")
+    relative = Path(link.local_path).relative_to(workspace.root).as_posix()
+    path = checked_path(workspace.root, relative)
+    return await workspace.member(drive, BoundFile(path, relative, "", link))

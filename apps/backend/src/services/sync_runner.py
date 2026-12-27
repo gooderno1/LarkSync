@@ -1447,6 +1447,8 @@ class SyncTaskRunner:
     ) -> bool:
         """双向同步上传前校验云端是否相对本地基线已变化。"""
         if force and status.trigger_source == "conflict_resolution":
+            from src.services.file_workspace import confirmed_member
+            await confirmed_member(task,link,drive_service)
             logger.info(
                 "冲突处理按本地优先强制覆盖云端: task_id={} path={} token={}",
                 task.id,
@@ -1550,16 +1552,12 @@ class SyncTaskRunner:
         link: SyncLinkItem,
         drive_service: DriveService,
     ) -> float | None:
-        parent_token = link.cloud_parent_token
-        if not parent_token:
-            parent_token = await self._resolve_cloud_parent(task, path, drive_service)
-        items = await self._list_files_all(drive_service, parent_token)
-        for item in items:
-            if item.token == link.cloud_token:
-                if item.modified_time is None:
-                    return None
-                return _parse_mtime(item.modified_time)
-        return None
+        from src.services.file_workspace import confirmed_member
+
+        _, item = await confirmed_member(task, link, drive_service)
+        if item.modified_time is None:
+            return None
+        return _parse_mtime(item.modified_time)
 
     @staticmethod
     def _cloud_mtime_baseline(link: SyncLinkItem) -> float:
@@ -2348,7 +2346,7 @@ class SyncTaskRunner:
             a=[item.block_hash for item in existing], b=block_hashes
         )
         opcodes = matcher.get_opcodes()
-        if not opcodes:
+        if not opcodes or all(op[0]=="equal" for op in opcodes):
             return False
 
         now = time.time()
@@ -2516,7 +2514,8 @@ class SyncTaskRunner:
             if not local_path.resolve().is_relative_to(Path(task.local_path).resolve()):
                 continue
             previous = await self._link_service.get_by_local_path(str(local_path))
-            if previous and (previous.task_id != task.id or previous.cloud_token != node.token):
+            if previous and (previous.task_id != task.id or previous.cloud_token != node.token
+                             or previous.via_shortcut != node.via_shortcut):
                 continue
             self._silence_path(task.id, local_path)
             local_path.mkdir(parents=True, exist_ok=True)
@@ -2535,6 +2534,7 @@ class SyncTaskRunner:
                 task_id=task.id,
                 updated_at=folder_mtime if folder_mtime is not None else time.time(),
                 cloud_parent_token=node.parent_token,
+                via_shortcut=node.via_shortcut,
             )
 
     def _build_cloud_folder_paths(
@@ -2604,12 +2604,9 @@ def _folder_cloud_tokens(folders: Iterable[tuple[DriveNode, Path]]) -> set[str]:
 
 
 def _docx_filename(name: str) -> str:
-    lower = name.lower()
-    if lower.endswith(".md"):
-        return sanitize_filename(name)
-    if lower.endswith(".docx") or lower.endswith(".doc"):
-        return f"{sanitize_path_segment(Path(name).stem)}.md"
-    return f"{sanitize_filename(name)}.md"
+    from src.services.markdown_identity import docx_filename
+
+    return docx_filename(name)
 
 
 _EXPORT_EXTENSION_MAP = {

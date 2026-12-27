@@ -144,6 +144,9 @@ class SyncLink(Base):
     placeholder_refresh_revision: Mapped[str | None] = mapped_column(
         String, nullable=True, default=None
     )
+    cloud_name: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    review_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    via_shortcut: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
 
 
 class SyncTombstone(Base):

@@ -14,7 +14,7 @@ from loguru import logger
 from src.core.config import ConfigManager, DeletePolicy
 from src.services.drive_service import DriveService
 from src.services.sync_block_service import SyncBlockService
-from src.services.sync_link_service import SyncLinkItem, SyncLinkService
+from src.services.sync_link_service import SyncLinkItem, SyncLinkService, stream_task_links
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import can_delete_path
@@ -346,9 +346,23 @@ class SyncDeleteSyncService:
                             tombstone.id, status="cancelled", reason="同步关系变化，取消旧删除请求",
                         )
                         continue
+                    from src.services.markdown_identity import direction_allowed
+                    direction = "upload" if tombstone.source == "local" else "download"
+                    blocked = binding.review_pending or not direction_allowed(task,binding,direction)
+                    if tombstone.cloud_type == "folder":
+                        async for child in stream_task_links(self._link_service,task.id):
+                            if Path(child.local_path).is_relative_to(local_path) and (
+                                child.review_pending or not direction_allowed(task,child,direction)
+                            ):
+                                blocked = True
+                                break
+                    if blocked:
+                        await self._tombstone_service.mark_status(
+                            tombstone.id,status="cancelled",reason="旧映射待核对或原始路径受保护，取消删除",
+                        )
+                        continue
                     if tombstone.cloud_type != "folder":
                         recover_swap(task.id, local_path)
-                    direction = "upload" if tombstone.source == "local" else "download"
                     if not can_delete_path(
                         task, local_path, direction, is_directory=tombstone.cloud_type == "folder",
                     ):
@@ -411,6 +425,8 @@ class SyncDeleteSyncService:
                                     task,
                                 )
                                 continue
+                            from src.services.file_workspace import confirmed_member
+                            await confirmed_member(task,binding,drive_service)
                             try:
                                 await delete_file(tombstone.cloud_token, tombstone.cloud_type)
                             except Exception as exc:

@@ -141,6 +141,8 @@ class FakeLinkService:
         local_resource_signature: str | None = None,
         resource_sync_revision: str | None = None,
         placeholder_refresh_revision: str | None = None,
+        cloud_name: str | None = None,
+        via_shortcut: bool = False,
     ):
         item = SyncLinkItem(
             local_path=local_path,
@@ -157,6 +159,8 @@ class FakeLinkService:
             local_resource_signature=local_resource_signature,
             resource_sync_revision=resource_sync_revision,
             placeholder_refresh_revision=placeholder_refresh_revision,
+            cloud_name=cloud_name,
+            via_shortcut=via_shortcut,
         )
         self.links[local_path] = item
         self.calls.append(item)
@@ -1308,7 +1312,7 @@ async def test_upload_markdown_with_file_link_uses_file_upload(tmp_path: Path) -
     runner = SyncTaskRunner(
         docx_service=FakeDocxService(),
         file_uploader=FakeFileUploader(),
-        drive_service=FakeDriveService([]),
+        drive_service=FakeDriveService([DriveFileList(files=[DriveFile(name=markdown_path.name,type="file",token="file-legacy-token")])]),
         link_service=link_service,
         import_task_service=FakeImportTaskService(),
     )

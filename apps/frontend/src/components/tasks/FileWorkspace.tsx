@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { apiFetchForAccount } from "../../lib/api";
+import { LegacyReview } from "./LegacyReview";
 import { FileHistory } from "./FileHistory";
 import { surfaceButton, type WorkspaceFile, type WorkspaceScope } from "./workspaceApi";
 
@@ -12,15 +13,17 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
   const [search, setSearch] = useState("");
   const [q, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
+  const [pending, setPending] = useState(false);
+  const [result, setResult] = useState("");
   const [selected, setSelected] = useState<WorkspaceFile>();
   const [busy, setBusy] = useState(false);
   const dialog = useRef<HTMLDivElement>(null);
   const control = useRef({ busy, onClose });
   control.current = { busy, onClose };
   const list = useQuery({
-    queryKey: ["workspace", accountId, taskId, q, offset],
+    queryKey: ["workspace", accountId, taskId, q, offset, pending],
     queryFn: ({ signal }) => apiFetchForAccount<{ items: WorkspaceFile[]; has_more: boolean }>(
-      `/sync/tasks/${encodeURIComponent(taskId)}/files?q=${encodeURIComponent(q)}&limit=${pageSize}&offset=${offset}`, accountId, { signal }),
+      `/sync/tasks/${encodeURIComponent(taskId)}/files?q=${encodeURIComponent(q)}&limit=${pageSize}&offset=${offset}&pending=${pending}`, accountId, { signal }),
     enabled: Boolean(accountId), retry: false, refetchOnWindowFocus: false, gcTime: 0,
   });
   useEffect(() => {
@@ -44,7 +47,7 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
   const paginate = (value: number) => { setSelected(undefined); setOffset(value); };
   return createPortal(
     <div className="fixed inset-0 z-50 grid place-items-center bg-[#102033]/35 p-4 backdrop-blur-sm">
-      <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby="workspace-title" className="flex h-[min(760px,90vh)] w-full max-w-[1100px] flex-col overflow-hidden rounded-2xl bg-white text-sm text-[#102033] shadow-xl">
+      <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby="workspace-title" className="flex [color-scheme:light] h-[min(760px,90vh)] w-full max-w-[1100px] flex-col overflow-hidden rounded-2xl bg-white text-sm text-[#102033] shadow-xl">
         <header className="flex items-center justify-between border-b border-[#d7e4f5] px-5 py-4">
           <h2 id="workspace-title" className="font-semibold">文件与版本</h2>
           <button type="button" className={surfaceButton} disabled={busy} onClick={onClose}>关闭</button>
@@ -55,14 +58,15 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
               <input className="min-w-0 flex-1 rounded-lg border border-[#d7e4f5] bg-white px-2 py-2 text-xs text-[#102033] placeholder:text-[#52657a] focus:border-[#3370ff] focus:outline-none" placeholder="输入文件名或路径" aria-label="搜索已同步文件" maxLength={512} value={search} disabled={busy} onChange={e => setSearch(e.target.value)} />
               <button className={surfaceButton} disabled={busy}>查找</button>
             </form>
+            <label className="flex items-center gap-2 text-xs text-[#52657a]"><input type="checkbox" className="accent-[#3370ff]" disabled={busy} checked={pending} onChange={e => { paginate(0); setPending(e.target.checked); }} />只看升级后待核对的文件</label>
             <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
               {list.isFetching && <p role="status">正在读取文件…</p>}
               {list.error && <p role="alert">{list.error.message}</p>}
               {list.data?.items.length === 0 && <p className="p-2 text-xs text-[#52657a]">没有匹配的已同步文件</p>}
               {list.data?.items.map(row =>
-                <button type="button" className="block w-full rounded-lg border border-transparent p-2 text-left hover:bg-white aria-pressed:border-[#bfd3ee] aria-pressed:bg-white" key={row.binding} aria-pressed={selected?.binding === row.binding} disabled={busy} onClick={() => setSelected(row)}>
+                <button type="button" className="block w-full rounded-lg border border-transparent p-2 text-left hover:bg-white aria-pressed:border-[#bfd3ee] aria-pressed:bg-white" key={row.binding} aria-pressed={selected?.binding === row.binding} disabled={busy} onClick={() => { setResult(""); setSelected(row); }}>
                   <span className="block break-all font-medium">{row.path}</span>
-                  <span className="text-xs text-[#52657a]">{row.kind === "file" ? "普通文件" : "在线文档"}</span>
+                  <span className="text-xs text-[#52657a]">{row.kind === "file" ? "普通文件" : "在线文档"}{row.via_shortcut && " · 快捷方式只读"}{row.review_pending && <strong className="ml-2 text-amber-700">待核对</strong>}</span>
                 </button>)}
             </div>
             {(offset > 0 || list.data?.has_more) && <div className="flex justify-between">
@@ -73,8 +77,10 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
           <section className="min-w-0 overflow-y-auto px-5 py-4">
             {selected ? <div key={selected.binding}>
               <h3 className="mb-4 break-all font-semibold">{selected.path}</h3>
+              {selected.review_pending && <LegacyReview accountId={accountId} taskId={taskId} file={selected} setBusy={setBusy} onDone={message => { setSelected(undefined); setResult(message); void list.refetch(); }} />}
               <FileHistory accountId={accountId} taskId={taskId} file={selected} setBusy={setBusy} />
             </div> : <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
+              {result && <p className="mb-4 select-text break-all rounded-lg bg-emerald-50 p-3 text-emerald-900" role="status">{result}</p>}
               <strong>选择一个已同步的文件</strong>
               <p className="max-w-sm text-xs leading-5 text-[#52657a]">比较本机与历史版本，或将旧版另存到同步目录外。飞书历史记录的可用范围取决于账号权限和保留期限。</p>
             </div>}

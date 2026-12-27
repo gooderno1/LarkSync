@@ -33,7 +33,7 @@ class SchemaMigration:
     upgrade: MigrationFn
 
 
-CURRENT_SCHEMA_VERSION = 14
+CURRENT_SCHEMA_VERSION = 15
 
 
 def create_engine(database_url: Optional[str] = None) -> AsyncEngine:
@@ -931,6 +931,17 @@ async def _apply_schema_v14(conn) -> None:
     )
 
 
+async def _apply_schema_v15(conn) -> None:
+    await _ensure_column(conn, table="sync_links", column="cloud_name", column_type="TEXT", default_value=None)
+    await _ensure_column(conn, table="sync_links", column="review_pending", column_type="BOOLEAN", default_value=False)
+    await _ensure_column(conn, table="sync_links", column="via_shortcut", column_type="BOOLEAN", default_value=False)
+    # A historical Docx digest can describe a lossy projection. Never infer its
+    # trusted revision from the timestamp or the filename.
+    await conn.execute(text(
+        "UPDATE sync_links SET review_pending=1 WHERE cloud_type IN ('doc','docx')"
+    ))
+
+
 _SCHEMA_MIGRATIONS = [
     SchemaMigration(
         version=1,
@@ -1002,6 +1013,11 @@ _SCHEMA_MIGRATIONS = [
         description="为同步任务增加文档与文件夹独立同步方向规则",
         upgrade=_apply_schema_v14,
     ),
+    SchemaMigration(
+        version=15,
+        description="保留原始云端名称并隔离尚未核对的历史在线文档映射",
+        upgrade=_apply_schema_v15,
+    ),
 ]
 
 
@@ -1034,9 +1050,13 @@ async def _backup_before_schema_upgrade(database_url: Optional[str]) -> Optional
                 )
                 with sqlite3.connect(backup_path) as destination:
                     source.backup(destination)
+                    if destination.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                        raise RuntimeError("升级前备份未通过完整性检查，已停止升级")
                 return backup_path
-        except sqlite3.DatabaseError:
-            return None
+        except sqlite3.DatabaseError as exc:
+            if _is_sqlite_corrupt_error(exc):
+                return None  # init_db uses the existing corrupt-database recovery path.
+            raise RuntimeError("数据库升级前备份失败，已停止升级") from exc
 
     import asyncio
 

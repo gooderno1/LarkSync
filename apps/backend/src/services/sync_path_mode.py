@@ -29,13 +29,25 @@ def resource_scope(task: SyncTaskItem):
         _resource_task.reset(marker)
 
 
+def source_task(task: SyncTaskItem) -> SyncTaskItem:
+    return _resource_task.get() or task
+
+
 def allows_resource_upload(path: Path, task: SyncTaskItem | None = None) -> bool:
+    return _allows_resource(path, "upload", task)
+
+
+def allows_resource_download(path: Path, task: SyncTaskItem | None = None) -> bool:
+    return _allows_resource(path, "download", task)
+
+
+def _allows_resource(path: Path, direction: SyncDirection, task: SyncTaskItem | None) -> bool:
     if in_protected_history(path):
         return False
     task = _resource_task.get() or task
     if task is None:
         return True
-    if not path_supports_direction(task, path, "upload") or path.is_symlink():
+    if not path_supports_direction(task, path, direction) or path.is_symlink():
         return False
     relative = _relative_key(task, path)
     if not relative:

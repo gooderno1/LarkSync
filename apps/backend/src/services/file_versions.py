@@ -28,7 +28,7 @@ from src.services.file_workspace import (
     WorkspaceError,
     checked_path,
 )
-from src.services.sync_path_mode import path_supports_direction
+from src.services.markdown_identity import direction_allowed
 from src.services.transfer_guard import (
     fingerprint,
     history_dir,
@@ -166,8 +166,8 @@ class FileVersions:
             bound.link.cloud_type == "file"
             and bound.link.local_hash
             and bound.path.is_file()
-            and path_supports_direction(self.ws.task, bound.path, "download")
-            and path_supports_direction(self.ws.task, bound.path, "upload")
+            and direction_allowed(self.ws.task, bound.link, "download")
+            and direction_allowed(self.ws.task, bound.link, "upload")
         )
 
     async def listing(self, bound: BoundFile, cursor: str | None = None) -> VersionPage:
@@ -319,6 +319,7 @@ class FileVersions:
                         existing_token=token,
                         expected_hash=current,
                         expected_size=bound.link.local_size,
+                        **({"remote_name": bound.link.cloud_name} if bound.link.cloud_name else {}),
                     )
                 updated = await self.page(bound)
                 if not updated.remote:
