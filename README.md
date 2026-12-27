@@ -6,11 +6,11 @@
 
 **把飞书 / Lark 云文档同步到本地，让你的编辑器、知识库和 AI 都能直接使用。**
 
-LarkSync 是 Windows / macOS 常驻桌面应用。它将云文档转成 Markdown、下载图片和附件，也支持把本地修改同步回云端。继续在飞书协作，同时拥有可搜索、可编辑的本地资料。
+LarkSync 连接一台 Windows 或 macOS 设备与飞书。新建 Markdown 默认按原文件同步。飞书在线文档在本地对应 Markdown 和资源文件，已有绑定继续生效。
 
 [下载安装包](https://github.com/gooderno1/LarkSync/releases) · [快速开始](docs/QUICK_START.md) · [通过 AI 使用](docs/AI_GUIDE.md) · [反馈问题](https://github.com/gooderno1/LarkSync/issues)
 
-> **V1.2.0 正式版**（2026-12-14）支持 Windows 后台低内存待机。关闭管理窗口后托盘保留目录监听，按原计划处理同步。双击快捷方式或通过托盘可重新打开管理界面。提供 Windows、Apple Silicon 和 Intel 安装包，详见 [V1.2.0 发布说明与下载](https://github.com/gooderno1/LarkSync/releases/tag/v1.2.0)。
+> **V1.3.0 正式版**（2026-12-28）在「任务详情 → 文件与版本」提供版本比较、历史核对、主动创建协作稿和本机归档。升级前请备份重要文件和应用数据。查看 [升级与恢复指南](docs/USAGE.md#文件与版本) 和 [正式版下载](https://github.com/gooderno1/LarkSync/releases/tag/v1.3.0)。
 
 ## 它能帮你做什么
 
@@ -18,6 +18,10 @@ LarkSync 是 Windows / macOS 常驻桌面应用。它将云文档转成 Markdown
 | --- | --- |
 | 原样同步 Markdown | 开启上传后，新建 MD 按普通文件保存，保留编码、换行、表格和原链接。已有飞书云文档仍对应本地 MD |
 | 保护同步中的编辑 | 使用同一份上传快照，覆盖前保留旧版，附件或版本核对失败时停写，避免同名误删 |
+| 找回旧版 | 在「版本历史」比较飞书普通文件版本和本机保护副本，先另存核对。符合条件的双向普通文件可恢复到原对象 |
+| 保留原件并创建协作稿 | 在「飞书协作」主动创建独立在线文档。原链接仍指向原件，通过核验后可确认切换或撤回 |
+| 保留 Markdown 及所引用的资料 | 在「引用与归档」检查本地路径、重复文件名和 PDF 页码，固定当前文件或完整工作集，随后从「本机归档」恢复到独立目录 |
+| 处理升级前的在线文档 | 核对旧映射，存在差异时先保留本地文件，另存对照稿后决定采用哪一侧 |
 | 让 Codex、WorkBuddy 读取飞书知识库 | 先同步到本地，AI 按需读取 Markdown 和文件，减少重复访问云端 |
 | 用 Obsidian / VS Code 整理资料 | 保留目录结构、图片相对路径和云端修改时间 |
 | 本地编辑，飞书继续协作 | 仅下载、仅上传、双向同步；文档和子文件夹可单独设置方向 |
@@ -33,7 +37,7 @@ LarkSync 是 Windows / macOS 常驻桌面应用。它将云文档转成 Markdown
 
 ## 开始使用
 
-1. 在 [V1.2.0 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.2.0) 选择 Windows `LarkSync-Setup-v1.2.0.exe`，或匹配 Apple Silicon（`arm64`）/ Intel（`x86_64`）的 macOS DMG；可使用同名 `.sha256` 校验下载文件。macOS 首次打开的系统放行步骤见 [快速开始](docs/QUICK_START.md)。
+1. 在 [V1.3.0 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.3.0) 选择 Windows `LarkSync-Setup-v1.3.0.exe`，或匹配 Apple Silicon（`arm64`）/ Intel（`x86_64`）的 macOS DMG；可使用同名 `.sha256` 校验下载文件。macOS 首次打开的系统放行步骤见 [快速开始](docs/QUICK_START.md)。
 2. 启动应用，点击“开始扫码连接”。首次通常需要先扫码创建个人应用，再扫码授权账号；无需安装 `lark-cli`。组织限制自动注册时，使用手动添加应用入口。
 3. 选择飞书文件夹和本地目录，创建一个**仅下载**任务。第一次建议从少量文档开始。
 4. 确认运行成功，并在本地看到 Markdown 和资源文件，再交给 AI 阅读或配置更多任务。
@@ -53,17 +57,18 @@ LarkSync 是 Windows / macOS 常驻桌面应用。它将云文档转成 Markdown
 - “把这个任务的 `参考资料` 子文件夹设为仅下载。”
 - “检查刚才同步失败的文件，告诉我需要处理什么。”
 
-**Codex**：安装 `integrations/skills/larksync` 到用户技能目录 `~/.agents/skills/larksync`，重新加载技能。**WorkBuddy**：将完整技能目录放入项目的 `.codebuddy/skills/larksync`，或在技能界面导入 [V1.2.0 通用技能包](https://github.com/gooderno1/LarkSync/releases/download/v1.2.0/LarkSync-Agent-Skill-1.2.0.zip)。客户端识别和调用步骤见 [AI 使用指南](docs/AI_GUIDE.md)。
+**Codex**：安装 `integrations/skills/larksync` 到用户技能目录 `~/.agents/skills/larksync`，重新加载技能。**WorkBuddy**：将完整技能目录放入项目的 `.codebuddy/skills/larksync`，或在技能界面导入 [V1.3.0 通用技能包](https://github.com/gooderno1/LarkSync/releases/download/v1.3.0/LarkSync-Agent-Skill-1.3.0.zip)。客户端识别和调用步骤见 [AI 使用指南](docs/AI_GUIDE.md)。
 
 应用负责保存凭据和执行同步；AI 使用附带的控制台 CLI 或技能中的纯 Python CLI。多账号必须明确选择账号；配置预览不写入；返回 `sync_complete: true` 才表示本次同步完成。
 
 ## 使用边界
 
-- 飞书文档以 Markdown 保存，复杂块和排版不保证与云端完全一致；支持范围见 [同步逻辑](docs/SYNC_LOGIC.md)。
+- 新建任务初始选择仅下载。开启上传后，新建 MD 默认保存一份飞书原文件，不自动创建原件库、镜像或协作稿。已有在线文档与旧增强模式的行为见 [同步逻辑](docs/SYNC_LOGIC.md)。
+- 在线文档转 Markdown 可能损失排版。保留链接文字和 PDF 页码不保证在飞书中可以直接跳转。飞书版本的可见范围和保留期依赖实际权限和服务。详情见 [能力验证与限制](docs/design/native-file-verification.md)。
 - 双向同步和上传会修改云端。冲突会保留副本，删除联动由策略控制；首次 AI 建任务默认仅下载且删除联动关闭。
 - 当前上传 / 下载频率是**全局设置**，会影响全部任务，不支持为每个任务独立设置时间表。
 - AI 可以发起授权并读取状态，扫码仍由用户在飞书 / Lark 官方页面完成。组织权限限制可能需要管理员处理。
-- 本地同步目录不是不可变备份；重要资料仍应使用独立备份策略。凭据与网络边界见 [安全与隐私](docs/SECURITY_AND_PRIVACY.md)。
+- 归档仅保存在本机。移除任务、更换目录或清理应用数据前请先恢复并另存重要归档。设备故障需依靠独立备份。详见 [安全与隐私](docs/SECURITY_AND_PRIVACY.md)。
 - 许可证为 **CC BY-NC-SA 4.0**，商业使用需另行取得许可，详见 [LICENSE](LICENSE)。
 
 ## 从源码运行与参与开发

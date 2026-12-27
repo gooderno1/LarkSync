@@ -1,6 +1,6 @@
 # 通过 Codex / WorkBuddy 使用 LarkSync
 
-适用版本：v1.0.0 及后续版本。正式安装包包含 AI 任务管理接口和原生 CLI，通用技能包随版本一同发布。当前版本：v1.2.0。更新时间：2026-12-14。
+适用版本：v1.0.0 及后续版本。正式安装包包含 AI 任务管理接口和原生 CLI，通用技能包随版本一同发布。当前版本：v1.3.0。更新时间：2026-12-28。
 
 ## 从一个 Git 链接开始
 
@@ -14,9 +14,11 @@ AI 需要能访问仓库、执行本地命令，且应用在同一台机器运�
 
 新建任务默认仅下载。明确允许上传后，新建 MD 原样同步，已有在线文档保留原身份。不要通过调整同步方向、上传选项或改名触发格式转换。原文件与协作副本的权限需要分别核对。
 
+涉及旧版取舍、恢复原文件、发布协作稿或切换关联时，请在桌面端「文件与版本」核对后另行确认。详见 [使用教程](USAGE.md#文件与版本)。
+
 ## 1. 安装应用
 
-- [V1.2.0 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.2.0)：Windows 选择 EXE；macOS 根据 Apple Silicon（arm64）/ Intel（x86_64）选择 DMG；技能使用 `LarkSync-Agent-Skill-1.2.0.zip`。
+- [V1.3.0 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.3.0)：Windows 选择 EXE；macOS 根据 Apple Silicon（arm64）/ Intel（x86_64）选择 DMG；技能使用 `LarkSync-Agent-Skill-1.3.0.zip`。
 - 读取具体 Release 的说明与 SHA256，不能只根据文件名假设兼容性。使用本指南命令需要 v1.0.0 或更新版本；从 v0.10.x 升级的用户先安装新版应用，再配置技能。
 - 启动应用后，默认 API 地址为 `http://localhost:18765`。CLI 不会自动启动另一个后端。
 - 只有源码开发才需要 Python / Node.js 依赖，步骤见 [使用教程](USAGE.md)。安装版附带 `LarkSyncCLI`，无需另装 Python。
