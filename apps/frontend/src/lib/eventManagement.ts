@@ -83,7 +83,7 @@ const PROBLEM_META: Record<EventProblemKey, EventProblemMeta> = {
     needsAction: true,
     summary: "增强 Markdown 模式尝试创建 `_LarkSync_MD_Mirror` 云端目录，但飞书返回 forbidden。",
     cause: "当前账号或应用没有在目标云端目录创建文件夹的权限，或目标位置不允许创建子文件夹。",
-    recommendedAction: "如果任务已改为仅下载，重新运行即可避免上行创建；双向任务可改为 doc_only，或补齐目标目录的创建权限后再重试。",
+    recommendedAction: "核对镜像目录的创建权限。无需继续更新镜像时，可在任务设置中选择“原样同步 MD”。",
   },
   docx_block_write_forbidden: {
     key: "docx_block_write_forbidden",

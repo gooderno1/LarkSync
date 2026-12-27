@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
@@ -25,6 +27,20 @@ const task: SyncTask = {
 };
 
 describe("TaskSettingsPanel", () => {
+  it("keeps a deliberate MD download-only policy when other files change direction", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const view = render(
+      <TaskSettingsPanel task={{ ...task, sync_mode: "bidirectional" }}
+        onClose={vi.fn()} onDelete={vi.fn()} onSave={onSave} />
+    );
+    try {
+      fireEvent.click(view.getByRole("button", { name: /^仅上传/ }));
+      fireEvent.click(view.getByRole("button", { name: /保存更改/ }));
+      await waitFor(() => expect(onSave).toHaveBeenCalledWith({ sync_mode: "upload_only" }));
+    } finally {
+      cleanup();
+    }
+  });
   it("keeps unknown scan totals and live elapsed time in settings", () => {
     const source = TASK_PAGE_SHOWCASE_STATUS.task_001;
     const runtimeView = describeSyncRuntime({ ...source, runtime: {

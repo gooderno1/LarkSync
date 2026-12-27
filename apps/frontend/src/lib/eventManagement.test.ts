@@ -29,7 +29,7 @@ describe("event management helpers", () => {
 
     expect(problem.key).toBe("mirror_folder_forbidden");
     expect(problem.title).toBe("权限禁止：云端镜像目录创建失败");
-    expect(problem.recommendedAction).toContain("doc_only");
+    expect(problem.recommendedAction).toContain("原样同步 MD");
     expect(problem.needsAction).toBe(true);
   });
 

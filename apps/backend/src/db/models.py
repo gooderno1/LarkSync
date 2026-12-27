@@ -194,7 +194,7 @@ class SyncTask(Base):
     base_path: Mapped[str | None] = mapped_column(String, nullable=True)
     sync_mode: Mapped[str] = mapped_column(String, nullable=False)
     update_mode: Mapped[str] = mapped_column(String, nullable=False, default="auto")
-    md_sync_mode: Mapped[str] = mapped_column(String, nullable=False, default="enhanced")
+    md_sync_mode: Mapped[str] = mapped_column(String, nullable=False, default="native")
     ignored_subpaths: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     path_sync_rules: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     delete_policy: Mapped[str | None] = mapped_column(String, nullable=True, default=None)

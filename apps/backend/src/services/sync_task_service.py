@@ -18,10 +18,12 @@ from src.db.session import get_session_maker
 from src.services.sync_path_mode import PathSyncRule, normalize_path_rules
 
 _OWNER_OPEN_ID_UNSET = object()
+_MD_SYNC_MODE_NATIVE = "native"
 _MD_SYNC_MODE_ENHANCED = "enhanced"
 _MD_SYNC_MODE_DOWNLOAD_ONLY = "download_only"
 _MD_SYNC_MODE_DOC_ONLY = "doc_only"
 _MD_SYNC_MODE_VALUES = {
+    _MD_SYNC_MODE_NATIVE,
     _MD_SYNC_MODE_ENHANCED,
     _MD_SYNC_MODE_DOWNLOAD_ONLY,
     _MD_SYNC_MODE_DOC_ONLY,
@@ -42,7 +44,7 @@ class SyncTaskItem:
     created_at: float
     updated_at: float
     last_run_at: float | None = None
-    md_sync_mode: str = _MD_SYNC_MODE_ENHANCED
+    md_sync_mode: str = _MD_SYNC_MODE_NATIVE
     ignored_subpaths: list[str] = field(default_factory=list)
     delete_policy: str | None = None
     delete_grace_minutes: int | None = None
@@ -83,7 +85,7 @@ class SyncTaskService:
         base_path: str | None,
         sync_mode: str,
         update_mode: str = "auto",
-        md_sync_mode: str = _MD_SYNC_MODE_ENHANCED,
+        md_sync_mode: str = _MD_SYNC_MODE_NATIVE,
         ignored_subpaths: list[str] | None = None,
         path_sync_rules: list[PathSyncRule | dict] | None = None,
         delete_policy: str | None = None,
@@ -400,7 +402,7 @@ class SyncTaskService:
         normalized = (value or "").strip().lower()
         if normalized in _MD_SYNC_MODE_VALUES:
             return normalized
-        return _MD_SYNC_MODE_ENHANCED
+        return _MD_SYNC_MODE_NATIVE
 
     def _resolve_task_delete_settings(
         self,

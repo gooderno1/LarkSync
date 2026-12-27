@@ -299,7 +299,7 @@ async def test_first_import_with_attachment_not_confirmed_without_upload(tmp_pat
     runner._sync_markdown_mirror_copy = AsyncMock()
     status = SyncTaskStatus("sync")
     await runner._upload_markdown(
-        make_task(tmp_path), status, p, doc, FakeFileUploader(), FakeDriveService([]), None
+        make_task(tmp_path), status, p, doc, FakeFileUploader(), FakeDriveService([]), None, create_document=True
     )
     assert doc.replace_calls or not status.completed_files
 
@@ -444,7 +444,7 @@ async def test_unmutated_preflight_not_permanently_poisoned(tmp_path):
         [DriveFileList(files=[DriveFile(name="note", type="docx", token="doc", modified_time="1")])]
     )
     sender = FakeFileUploader()
-    await r._upload_markdown(make_task(tmp_path), SyncTaskStatus("sync"), p, doc, sender, drive, None)
+    await r._upload_markdown(make_task(tmp_path), SyncTaskStatus("sync"), p, doc, sender, drive, None, create_document=True)
     assert not sender.calls
     assert not (history_dir("sync", p) / ".docx.pending").exists()
 

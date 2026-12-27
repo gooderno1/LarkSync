@@ -1,4 +1,4 @@
-import type { CloudSelection } from "../types";
+import type { MdSyncMode, CloudSelection } from "../types";
 
 export type NewTaskPayloadInput = {
   taskName: string;
@@ -8,7 +8,7 @@ export type NewTaskPayloadInput = {
   taskBasePath: string;
   taskSyncMode: string;
   taskUpdateMode: string;
-  taskMdSyncMode: "enhanced" | "download_only" | "doc_only";
+  taskMdSyncMode: MdSyncMode;
   taskUploadEnabled: boolean;
   taskDeletePolicy: "off" | "safe" | "strict";
   taskDeleteGraceMinutes: string;

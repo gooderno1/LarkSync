@@ -15,7 +15,7 @@ import { useAuth } from "../hooks/useAuth";
 import { useAccounts } from "../hooks/useAccounts";
 import { syncModeSupportsUpload } from "../lib/constants";
 import { useToast } from "./ui/toast";
-import type { CloudSelection } from "../types";
+import type { MdSyncMode, CloudSelection } from "../types";
 import { NewTaskCloudStep } from "./tasks/NewTaskCloudStep";
 import { NewTaskLocalStep } from "./tasks/NewTaskLocalStep";
 import { NewTaskStrategyStep } from "./tasks/NewTaskStrategyStep";
@@ -46,7 +46,7 @@ export function NewTaskModal({ open, onClose, onCreated }: Props) {
   const [manualCloudError, setManualCloudError] = useState<string | null>(null);
   const [taskSyncMode, setTaskSyncMode] = useState("download_only");
   const [taskUpdateMode, setTaskUpdateMode] = useState("auto");
-  const [taskMdSyncMode, setTaskMdSyncMode] = useState<"enhanced" | "download_only" | "doc_only">("download_only");
+  const [taskMdSyncMode, setTaskMdSyncMode] = useState<MdSyncMode>("native");
   const [taskDeletePolicy, setTaskDeletePolicy] = useState<"off" | "safe" | "strict">("safe");
   const [taskDeleteGraceMinutes, setTaskDeleteGraceMinutes] = useState("30");
   const [taskEnabled, setTaskEnabled] = useState(true);
@@ -140,7 +140,7 @@ export function NewTaskModal({ open, onClose, onCreated }: Props) {
     setManualCloudError(null);
     setTaskSyncMode("download_only");
     setTaskUpdateMode("auto");
-    setTaskMdSyncMode("download_only");
+    setTaskMdSyncMode("native");
     setTaskDeletePolicy("safe");
     setTaskDeleteGraceMinutes("30");
     setTaskEnabled(true);

@@ -80,7 +80,7 @@ describe("new task wizard panels smoke", () => {
         selectedCloud={{ token: "folder", name: "根目录", path: "根目录" }}
         taskSyncMode="bidirectional"
         taskUpdateMode="auto"
-        taskMdSyncMode="enhanced"
+        taskMdSyncMode="native"
         taskDeletePolicy="safe"
         taskDeleteGraceMinutes="30"
         taskEnabled
@@ -96,7 +96,9 @@ describe("new task wizard panels smoke", () => {
 
     expect(html).toContain("同步模式");
     expect(html).toContain("任务摘要");
-    expect(html).toContain("增强 MD 上传");
+    expect(html).toContain("原样同步 MD");
+    expect(html).toContain("已绑定的飞书云文档");
+    expect(html).not.toContain("增强 MD 上传");
     expect(html).toContain("关闭联动");
     expect(html).toContain("安全删除");
     expect(html).toContain("严格删除");

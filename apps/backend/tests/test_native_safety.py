@@ -67,7 +67,7 @@ async def test_edit_during_publication_cannot_mix_source_and_finish_stat(tmp_pat
 
     runner._sync_markdown_mirror_copy = mirror
     await runner._upload_markdown(
-        make_task(tmp_path, sync_mode="upload_only"),
+        make_task(tmp_path, sync_mode="upload_only", md_sync_mode="enhanced"),
         SyncTaskStatus("sync"),
         path,
         SimpleNamespace(replace_document_content=replace),
@@ -240,7 +240,7 @@ async def test_mirror_failure_cannot_advance_confirmed_baseline(tmp_path, monkey
     runner._sync_markdown_mirror_copy = AsyncMock(side_effect=RuntimeError("mirror"))
     with pytest.raises(RuntimeError, match="mirror"):
         await runner._upload_markdown(
-            make_task(tmp_path, sync_mode="upload_only"),
+            make_task(tmp_path, sync_mode="upload_only", md_sync_mode="enhanced"),
             SyncTaskStatus("sync"),
             path,
             SimpleNamespace(replace_document_content=AsyncMock()),
@@ -460,7 +460,7 @@ async def test_upload_only_also_needs_a_verified_cloud_baseline(tmp_path):
     link = SyncLinkItem(str(path), "unknown", "docx", "sync", 0, cloud_parent_token="folder")
     status = SyncTaskStatus("sync")
     assert await runner._block_markdown_upload_when_cloud_changed(
-        task=make_task(tmp_path, sync_mode="upload_only"),
+        task=make_task(tmp_path, sync_mode="upload_only", md_sync_mode="enhanced"),
         status=status,
         path=path,
         link=link,

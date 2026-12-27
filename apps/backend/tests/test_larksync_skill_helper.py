@@ -46,7 +46,8 @@ def test_build_download_config_payload_invalid_daily_time() -> None:
 
 def test_infer_md_sync_mode() -> None:
     assert helper.infer_md_sync_mode("download_only") == "download_only"
-    assert helper.infer_md_sync_mode("bidirectional") == "enhanced"
+    assert helper.infer_md_sync_mode("bidirectional") == "native"
+    assert helper.infer_md_sync_mode("upload_only") == "native"
 
 
 def test_build_task_payload() -> None:

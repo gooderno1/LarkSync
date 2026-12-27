@@ -22,8 +22,8 @@ class SyncTaskCreateRequest(BaseModel):
     update_mode: Literal["auto", "partial", "full"] = Field(
         default="auto", description="更新模式"
     )
-    md_sync_mode: Literal["enhanced", "download_only", "doc_only"] = Field(
-        default="enhanced", description="Markdown 上传模式"
+    md_sync_mode: Literal["native", "enhanced", "download_only", "doc_only"] = Field(
+        default="native", description="新 MD 原样上传，已有云文档按绑定同步"
     )
     ignored_subpaths: list[str] | None = Field(
         default=None,
@@ -44,7 +44,7 @@ class SyncTaskUpdateRequest(BaseModel):
     base_path: str | None = None
     sync_mode: SyncMode | None = None
     update_mode: Literal["auto", "partial", "full"] | None = None
-    md_sync_mode: Literal["enhanced", "download_only", "doc_only"] | None = None
+    md_sync_mode: Literal["native", "enhanced", "download_only", "doc_only"] | None = None
     ignored_subpaths: list[str] | None = None
     delete_policy: DeletePolicy | None = None
     delete_grace_minutes: int | None = Field(default=None, ge=0)

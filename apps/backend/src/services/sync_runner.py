@@ -89,10 +89,12 @@ _LEGACY_DOCX_PLACEHOLDER_MARKERS = (
 _LEGACY_DOCX_SCAN_BYTES = 262_144
 _CLOUD_MD_MIRROR_CACHE_PREFIX = "__md_mirror__"
 _LOCAL_TRASH_DIR_NAME = ".larksync_trash"
+_MD_SYNC_MODE_NATIVE = "native"
 _MD_SYNC_MODE_ENHANCED = "enhanced"
 _MD_SYNC_MODE_DOWNLOAD_ONLY = "download_only"
 _MD_SYNC_MODE_DOC_ONLY = "doc_only"
 _MD_SYNC_MODE_VALUES = {
+    _MD_SYNC_MODE_NATIVE,
     _MD_SYNC_MODE_ENHANCED,
     _MD_SYNC_MODE_DOWNLOAD_ONLY,
     _MD_SYNC_MODE_DOC_ONLY,
@@ -1358,6 +1360,7 @@ class SyncTaskRunner:
         import_task_service: ImportTaskService,
         *,
         force: bool = False,
+        create_document: bool = False,
     ) -> None:
         with runtime_operation("updating_document"), upload_snapshot(path):
             await self._markdown_upload_service.upload_markdown(
@@ -1369,6 +1372,7 @@ class SyncTaskRunner:
                 drive_service,
                 import_task_service,
                 force=force,
+                create_document=create_document,
             )
 
             await self._requeue_changed_snapshot(task, path)

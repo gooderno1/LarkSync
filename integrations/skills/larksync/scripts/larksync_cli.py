@@ -18,7 +18,7 @@ from urllib.parse import quote, urlencode, urlparse
 DEFAULT_BASE_URL = "http://localhost:18765"
 MODE_CHOICES = ("download_only", "bidirectional", "upload_only")
 UNIT_CHOICES = ("seconds", "hours", "days")
-TASK_MD_MODE_CHOICES = ("enhanced", "download_only", "doc_only")
+TASK_MD_MODE_CHOICES = ("native", "enhanced", "download_only", "doc_only")
 TASK_UPDATE_MODE_CHOICES = ("auto", "partial", "full")
 DELETE_POLICY_CHOICES = ("off", "safe", "strict")
 LOG_ORDER_CHOICES = ("desc", "asc")
@@ -126,7 +126,7 @@ def _validate_hhmm(value: str) -> bool:
 def infer_md_sync_mode(sync_mode: str) -> str:
     if sync_mode == "download_only":
         return "download_only"
-    return "enhanced"
+    return "native"
 
 
 def build_download_config_payload(value: float, unit: str, daily_time: str) -> dict[str, Any]:

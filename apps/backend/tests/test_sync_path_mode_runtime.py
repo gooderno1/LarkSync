@@ -50,7 +50,7 @@ async def test_upload_guard_applies_to_forced_upload_and_uses_effective_mode(tmp
     await runner._upload_path(task, status, path, None, None, None, None)
     effective = runner._path_upload_service._upload_markdown.await_args.args[0]
     assert effective.sync_mode == "upload_only"
-    assert effective.md_sync_mode == "doc_only"
+    assert effective.md_sync_mode == "native"
 
 
 @pytest.mark.asyncio

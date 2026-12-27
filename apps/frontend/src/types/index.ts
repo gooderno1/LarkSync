@@ -115,6 +115,8 @@ export type ProblemSummary = {
   by_severity: Record<string, number>;
 };
 
+export type MdSyncMode = "native" | "enhanced" | "download_only" | "doc_only";
+
 export type PathSyncRule = {
   path: string;
   kind: "file" | "folder";
@@ -134,7 +136,7 @@ export type SyncTask = {
   base_path?: string | null;
   sync_mode: string;
   update_mode?: string | null;
-  md_sync_mode?: "enhanced" | "download_only" | "doc_only" | null;
+  md_sync_mode?: MdSyncMode | null;
   ignored_subpaths?: string[] | null;
   path_sync_rules?: PathSyncRule[];
   delete_policy?: "off" | "safe" | "strict" | null;

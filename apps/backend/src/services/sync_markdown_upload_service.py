@@ -105,11 +105,14 @@ class SyncMarkdownUploadService:
         import_task_service: ImportTaskService,
         *,
         force: bool = False,
+        create_document: bool = False,
     ) -> None:
         link = await self._link_service.get_by_local_path(str(path))
         if link and link.task_id != task.id:
             raise RuntimeError("此路径属于其他任务，未覆盖")
-        if link and link.cloud_type == "file":
+        # A filename extension never authorizes creation of an online document.
+        # Historical mirror settings only apply to already bound online documents.
+        if (link and link.cloud_type == "file") or (not link and not create_document):
             await self._upload_file(
                 task,
                 status,

@@ -26,7 +26,7 @@ const task = (
   base_path: null,
   sync_mode: syncMode,
   update_mode: "auto",
-  md_sync_mode: syncMode === "download_only" ? "download_only" : "enhanced",
+  md_sync_mode: syncMode === "download_only" ? "download_only" : "native",
   ignored_subpaths: [],
   delete_policy: "safe",
   delete_grace_minutes: 1440,

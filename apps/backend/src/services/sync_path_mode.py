@@ -128,6 +128,9 @@ def _mode_for_key(task: SyncTaskItem, relative: str | None) -> str:
 
 def path_supports_direction(task: SyncTaskItem, path: Path, direction: SyncDirection) -> bool:
     relative = _relative_key(task, path)
+    if direction == "upload" and path.suffix.casefold() == ".md" and task.sync_mode != "download_only":
+        if task.md_sync_mode == "download_only":
+            return False
     return relative is not None and mode_supports_direction(_mode_for_key(task, relative), direction)
 
 
@@ -135,7 +138,7 @@ def task_for_path(task: SyncTaskItem, path: Path) -> SyncTaskItem:
     mode = effective_sync_mode(task, path)
     md_mode = task.md_sync_mode
     if task.sync_mode == "download_only" and mode_supports_direction(mode, "upload") and md_mode == "download_only":
-        md_mode = "doc_only"
+        md_mode = "native"
     if task.sync_mode == mode and task.md_sync_mode == md_mode:
         return task
     return replace(task, sync_mode=mode, md_sync_mode=md_mode)
@@ -156,6 +159,10 @@ def can_delete_path(
         if is_directory and key.startswith(f"{relative}/"):
             return False
     if is_directory:
+        if direction == "upload" and task.sync_mode != "download_only" and task.md_sync_mode == "download_only":
+            # A deleted directory no longer supplies a complete inventory of its MD files.
+            # Only propagate individually verified, eligible child deletions.
+            return False
         for rule in task.path_sync_rules:
             key = _key(rule.path)
             if key.startswith(f"{relative}/") and not mode_supports_direction(rule.sync_mode, direction):

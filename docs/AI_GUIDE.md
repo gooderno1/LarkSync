@@ -12,6 +12,8 @@ LarkSync 负责把飞书 / Lark 云文档持续同步到本地 Markdown 和文�
 
 AI 需要能访问仓库、执行本地命令，且应用在同一台机器运行。仅能聊天、不能操作本机的客户端可解释和生成配置，但无法实际安装或控制任务。
 
+新建任务默认仅下载。明确允许上传后，新建 MD 原样同步，已有在线文档保留原身份。不要通过调整同步方向、上传选项或改名触发格式转换。原文件与协作副本的权限需要分别核对。
+
 ## 1. 安装应用
 
 - [V1.2.0 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.2.0)：Windows 选择 EXE；macOS 根据 Apple Silicon（arm64）/ Intel（x86_64）选择 DMG；技能使用 `LarkSync-Agent-Skill-1.2.0.zip`。

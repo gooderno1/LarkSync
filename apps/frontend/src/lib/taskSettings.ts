@@ -1,4 +1,4 @@
-import type { PathSyncRule, SyncTask } from "../types";
+import type { MdSyncMode, PathSyncRule, SyncTask } from "../types";
 import { rulesEqual } from "./pathSyncRules";
 import { syncModeSupportsUpload } from "./constants";
 import { parseDeleteGraceMinutes } from "./taskManagement";
@@ -6,7 +6,7 @@ import { parseDeleteGraceMinutes } from "./taskManagement";
 export type TaskSettingsDraft = {
   syncMode: string;
   updateMode: string;
-  mdSyncMode: "enhanced" | "download_only" | "doc_only";
+  mdSyncMode: MdSyncMode;
   deletePolicy: "off" | "safe" | "strict";
   deleteGraceMinutes: string;
   pathSyncRules: PathSyncRule[];
@@ -22,7 +22,7 @@ export function createTaskSettingsDraft(task: SyncTask): TaskSettingsDraft {
   return {
     syncMode: task.sync_mode,
     updateMode: task.update_mode || "auto",
-    mdSyncMode: (task.md_sync_mode || "enhanced") as TaskSettingsDraft["mdSyncMode"],
+    mdSyncMode: (task.md_sync_mode || "native") as TaskSettingsDraft["mdSyncMode"],
     deletePolicy: (task.delete_policy || "safe") as TaskSettingsDraft["deletePolicy"],
     deleteGraceMinutes: String(task.delete_grace_minutes ?? 30),
     pathSyncRules: (task.path_sync_rules || []).map((rule) => ({ ...rule })),
@@ -70,7 +70,7 @@ export function buildTaskSettingsPatch(
   if (!rulesEqual(draft.pathSyncRules, task.path_sync_rules || [])) patch.path_sync_rules = draft.pathSyncRules;
   if (draft.syncMode !== task.sync_mode) patch.sync_mode = draft.syncMode;
   if (draft.updateMode !== (task.update_mode || "auto")) patch.update_mode = draft.updateMode;
-  if (draft.mdSyncMode !== (task.md_sync_mode || "enhanced")) patch.md_sync_mode = draft.mdSyncMode;
+  if (draft.mdSyncMode !== (task.md_sync_mode || "native")) patch.md_sync_mode = draft.mdSyncMode;
 
   const draftGrace = parseDeleteGraceMinutes(draft.deletePolicy, draft.deleteGraceMinutes, 30);
   if (draft.deletePolicy !== (task.delete_policy || "safe") || draftGrace !== persistedDeleteGrace(task)) {

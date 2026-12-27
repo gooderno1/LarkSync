@@ -17,9 +17,10 @@ export const updateModeLabels: Record<string, string> = {
 };
 
 export const mdSyncModeLabels: Record<string, string> = {
-  enhanced: "增强 MD 上传",
+  native: "原样同步 MD",
+  enhanced: "原样同步 · 旧文档保留镜像",
   download_only: "MD 仅下载",
-  doc_only: "仅云文档上传",
+  doc_only: "原样同步 · 旧文档不建镜像",
 };
 
 export function syncModeSupportsUpload(syncMode: string): boolean {

@@ -19,7 +19,7 @@
 - 优先级：文件精确匹配 > 最近的子文件夹规则 > 父文件夹规则 > 任务默认方向。文件夹规则包含后续新增的子项；忽略规则优先于对象规则。
 - 示例：任务默认双向，`归档` 设为仅下载，`归档/设计说明.md` 设为仅上传。归档中的其他文档只下载，设计说明只上传，归档以外仍双向。
 - 调度：任务默认仅下载时，也会为允许上传的独立对象开启上传调度及监听；默认仅上传任务同样支持独立下载对象。手动、首次无删除补齐、强制冲突处理均按对象方向过滤。
-- Markdown：仅下载对象不会回写正文、重建上行块状态或上传镜像。默认仅下载任务中允许上传的对象，若任务 MD 策略也为仅下载，则该对象使用仅云文档上传。
+- Markdown：仅下载对象不会回写正文、重建上行块状态或上传镜像。默认仅下载任务中单独允许上传的对象按绑定处理，未绑定的 MD 原样上传。引用目标的权限仍由它自己的路径决定。
 - 删除：沿用任务删除策略与宽限时间，但仅在对象允许的方向执行。父文件夹包含禁止该方向的规则或忽略子项时，禁止递归删除父文件夹，允许方向的其他子项独立处理。规则变更后，待执行墓碑重新校验，禁止的删除会取消。
 - 持久化：schema v14 为任务增加 JSON 文本列，旧任务默认无独立规则。清空数组恢复任务默认方式；单条“恢复继承”恢复最近父规则或任务默认方式。
 - 限制：当前规则固定在相对路径上，不跟随云端 token 或文件重命名。移动、重命名或调整任务根目录后应检查规则目标。
@@ -43,11 +43,11 @@
 ### 2.1 SyncLink（sync_links）
 用于“本地路径 <-> 云端文件”的映射与**最近同步时间**记录。
 
-- `local_path`：本地文件路径（主键）
+- `account_id` 和 `local_path` 共同定位账号内的绑定。
 - `cloud_token` / `cloud_type`
 - `updated_at`：
   - **下载后**：写入云端 `modified_time`（用于判断“本地是否更新”）
-  - **上传后**：写入本地文件 `mtime`（用于判断“是否重复上传”）
+  - **上传后**记录确认时间。实际上传原文的 `local_hash`、`local_size` 和 `local_mtime` 来自同一快照。
 
 ### 2.2 SyncBlockState（sync_block_states）
 用于 Markdown 局部更新（partial）时的**块级状态**。
@@ -101,21 +101,14 @@
 
 ### 4.2 Markdown 文件上传
 
-#### 4.2.1 新建场景（本地无映射）
-1. 上传 Markdown 原文件到云端（普通文件上传）。
-2. 创建 import_task（将 .md 转为 Docx）。
-3. 轮询云端目录，获取新文档 token。
-4. 建立 `sync_links` 映射。
+#### 4.2.1 原生文件
 
-**接口调用**
-- `POST /open-apis/drive/v1/files/upload_all`（小文件）或分片上传三步：
-  - `POST /open-apis/drive/v1/files/upload_prepare`
-  - `POST /open-apis/drive/v1/files/upload_part`（按分片次数）
-  - `POST /open-apis/drive/v1/files/upload_finish`
-- `POST /open-apis/drive/v1/import_tasks`：1 次
-- `GET /open-apis/drive/v1/files`：最多 10 次（轮询查找新 doc，间隔 1s）
+- 新建 MD 和已有普通文件绑定走普通文件传输。上传与下载不读取文本编码，不改写正文、页码和相对路径，不导入或创建镜像。云端可否点击相对路径由飞书客户端决定。
+- 新任务允许上传时默认 `native`。新建任务向导的初始方向仍为仅下载。已有任务的方向和 MD 选项独立保留。
+- `download_only` 禁止 MD 上行。允许上传其他文件但禁传 MD 时，MD 本身和可能连带删除 MD 的目录不会向云端传播删除。其他允许上传的子文件仍可单独处理。旧任务的 `enhanced` 仅对已绑定在线文档更新原文镜像。`doc_only` 仍不创建镜像。两种旧选项也按原件上传未绑定的新 MD。
+- 同名文件没有经过验证的绑定时保留双方，禁止删除旧文件或重建对象规避失败。
 
-#### 4.2.2 更新场景（已有映射）
+#### 4.2.2 已绑定的飞书在线文档
 支持 `update_mode = auto / partial / full`。
 
 **partial / auto（块级更新）**
@@ -143,24 +136,23 @@
 - `DELETE /open-apis/docx/v1/documents/{document_id}/blocks/{root_block_id}/children/batch_delete`：按 50 一批
 - 图片/附件上传与 patch 同上
 
-### 4.3 非 Markdown 文件上传
+### 4.3 普通文件上传
 
-- 直接按文件上传（upload_all 或分片上传）
-- 写入 `sync_links.updated_at = 本地 mtime`
+- 不超过 20 MiB 走 `upload_all`，大文件依次执行 `upload_prepare`、`upload_part` 和 `upload_finish`。已绑定对象使用原文件身份。
+- 覆盖前核对远端内容与基线，完成后回读验证。第一次创建未获得可靠结果时停止自动重放。
 
-## 5. “谁更新谁”的判断规则
+## 5. 同步判定
 
-- **下载阶段**：若 `local_mtime > cloud_mtime + 1s`，视为本地较新，跳过下载。
-- **上传阶段**：
-  - 若有块级状态，优先比对 `file_hash` 与 block_state；
-  - 若无块级状态，则使用 `mtime <= updated_at + 1s` 作为“未修改”的判断阈值。
+- 已绑定本地文件以内容哈希为准。时间和大小用于筛选，不能独立授权覆盖。双端均变化时保留本地内容并登记冲突。冲突操作完成前核对绑定与原冲突内容。
+- Docx 更新受文档版本和附件完整性约束。旧绑定缺少已确认版本时不能按时间接管当前内容。
+- 详情与校验范围见[原生文件核验及数据保护说明](design/native-file-verification.md)。
 
 ## 6. 关键参数（当前实现）
 
 - Watcher debounce：2 秒
 - Watcher ignore（静默期）：5 秒
 - 启动保护阈值：48 小时；触发后先执行无删除补齐，再进入常规同步。
-- import_task 轮询：最多 10 次，每次 1 秒
+- 主动导入按任务回执轮询，默认最多 60 次，间隔 2 秒。存在截断或资源警告时不确认转换。
 - Docx list_blocks page_size：500
 - 默认调度：
   - 上传：`upload_interval_value=2`, `upload_interval_unit=seconds`

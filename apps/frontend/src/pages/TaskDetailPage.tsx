@@ -531,7 +531,7 @@ export function TaskDetailPage({ taskId, onBack, showcase }: TaskDetailPageProps
                 ["更新策略", updateModeLabels[task.update_mode || "auto"]],
                 ["冲突处理", "云端优先（保留副本）"],
                 ["删除联动", deletePolicyLabel(task.delete_policy)],
-                ["MD 模式", task.sync_mode === "download_only" ? "不适用" : mdSyncModeLabels[task.md_sync_mode || "enhanced"]],
+                ["MD 模式", task.sync_mode === "download_only" ? "不适用" : mdSyncModeLabels[task.md_sync_mode || "native"]],
               ].map(([label, value]) => <div className="flex justify-between gap-3" key={label}><dt className="text-[#6b7f96]">{label}</dt><dd className="truncate text-right font-medium text-[#334762]" title={value}>{value}</dd></div>)}
             </dl>
             <button className="mt-1.5 text-xs font-semibold text-[#3370ff]" onClick={() => setSettingsOpen(true)} type="button">查看详情 ›</button>

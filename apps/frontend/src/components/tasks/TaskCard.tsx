@@ -25,7 +25,7 @@ import {
   IconTrash,
   ModeIcon,
 } from "../Icons";
-import type { SyncTask, SyncTaskStatus } from "../../types";
+import type { MdSyncMode, SyncTask, SyncTaskStatus } from "../../types";
 
 type TaskCardProps = {
   task: SyncTask;
@@ -38,12 +38,12 @@ type TaskCardProps = {
   onTogglePath: (side: "local" | "cloud") => void;
   syncModeValue: string;
   updateModeValue: string;
-  mdSyncModeValue: "enhanced" | "download_only" | "doc_only";
+  mdSyncModeValue: MdSyncMode;
   deletePolicyValue: "off" | "safe" | "strict";
   deleteGraceValue: string;
   onSyncModeChange: (value: string) => void;
   onUpdateModeChange: (value: string) => void;
-  onMdSyncModeChange: (value: "enhanced" | "download_only" | "doc_only") => void;
+  onMdSyncModeChange: (value: MdSyncMode) => void;
   onDeletePolicyChange: (value: "off" | "safe" | "strict") => void;
   onDeleteGraceChange: (value: string) => void;
   onApplySyncMode: () => void;
@@ -176,7 +176,7 @@ export function TaskCard({
             MD：
             {task.sync_mode === "download_only"
               ? "不适用（仅下载）"
-              : mdSyncModeLabels[task.md_sync_mode || "enhanced"]}
+              : mdSyncModeLabels[task.md_sync_mode || "native"]}
           </span>
           <span className="rounded-lg border border-[#c9d8ec] bg-[#f8fbff] px-3 py-1">
             {deletePolicyLabel(task.delete_policy)}
@@ -383,13 +383,14 @@ export function TaskCard({
                     value={mdSyncModeValue}
                     onChange={(e) =>
                       onMdSyncModeChange(
-                        e.target.value as "enhanced" | "download_only" | "doc_only"
+                        e.target.value as MdSyncMode
                       )
                     }
                   >
-                    <option value="enhanced">增强 MD 上传</option>
+                    <option value="native">原样同步 MD</option>
+                    <option value="enhanced">原样同步并保留已有云文档的 MD 镜像</option>
                     <option value="download_only">MD 仅下载</option>
-                    <option value="doc_only">仅云文档上传</option>
+                    <option value="doc_only">兼容旧任务 · 已有云文档不建镜像</option>
                   </select>
                   <button
                     className="rounded-lg border border-[#c9d8ec] bg-white px-4 py-2 text-xs font-medium text-[#3370ff] hover:bg-[#eef5ff]"
@@ -400,11 +401,9 @@ export function TaskCard({
                   </button>
                 </div>
                 <p className="mt-2 text-[11px] leading-5 text-[#6b7f96]">
-                  {mdSyncModeValue === "enhanced"
-                    ? "增强：上传云文档，并维护云端 MD 副本目录。"
-                    : mdSyncModeValue === "download_only"
-                      ? "仅下载：不执行本地 MD 上行，适合把飞书作为默认编辑端。"
-                      : "仅云文档：只更新云文档，不保留云端 MD 副本（复杂格式可能有损耗）。"}
+                  {mdSyncModeValue === "download_only"
+                    ? "仅下载云端内容，本地 MD 的修改不会上传。"
+                    : "新建 MD 按原文件同步。已绑定的飞书云文档仍更新原文档。镜像选项仅影响已有云文档。"}
                 </p>
               </>
             ) : (

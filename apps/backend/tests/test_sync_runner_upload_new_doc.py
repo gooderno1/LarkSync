@@ -244,6 +244,7 @@ async def test_upload_markdown_creates_cloud_doc(tmp_path: Path) -> None:
         runner._file_uploader,
         runner._drive_service,
         runner._import_task_service,
+        create_document=True,
     )
 
     assert status.failed_files == 0
@@ -316,6 +317,7 @@ async def test_upload_new_markdown_with_large_table_runs_block_replace_after_imp
         runner._file_uploader,
         runner._drive_service,
         runner._import_task_service,
+        create_document=True,
     )
 
     assert status.failed_files == 0
@@ -377,6 +379,7 @@ async def test_upload_new_markdown_with_local_image_runs_block_replace_after_imp
         runner._file_uploader,
         runner._drive_service,
         runner._import_task_service,
+        create_document=True,
     )
 
     assert status.failed_files == 0
@@ -682,6 +685,7 @@ async def test_upload_markdown_refuses_to_claim_unknown_same_name_doc(tmp_path: 
         runner._file_uploader,
         runner._drive_service,
         runner._import_task_service,
+        create_document=True,
     )
 
     assert status.failed_files == 1
@@ -821,6 +825,7 @@ async def test_upload_markdown_new_doc_initializes_baseline_before_bidirectional
         runner._file_uploader,
         runner._drive_service,
         runner._import_task_service,
+        create_document=True,
     )
 
     assert status.failed_files == 0
@@ -1034,6 +1039,7 @@ async def test_upload_markdown_syncs_md_copy_to_cloud_mirror_folder(tmp_path: Pa
         cloud_folder_name=None,
         base_path=None,
         sync_mode="upload_only",
+        md_sync_mode="enhanced",
         update_mode="full",
         enabled=True,
         created_at=0,
@@ -1382,6 +1388,7 @@ async def test_upload_markdown_import_failure_preserves_source_md(tmp_path: Path
         runner._file_uploader,
         drive,
         runner._import_task_service,
+        create_document=True,
     )
 
     assert status.failed_files == 1

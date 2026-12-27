@@ -54,7 +54,7 @@ def test_opposite_rules_enable_task_scheduler_and_markdown_upload(tmp_path: Path
     assert task_supports_direction(task, "download")
     effective = task_for_path(task, tmp_path / "one.md")
     assert effective.sync_mode == "upload_only"
-    assert effective.md_sync_mode == "doc_only"
+    assert effective.md_sync_mode == "native"
     assert task.md_sync_mode == "download_only"
 
 

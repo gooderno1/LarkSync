@@ -23,7 +23,7 @@ async def test_create_and_list_tasks(tmp_path) -> None:
     assert item.id
     assert item.local_path == "C:/docs"
     assert item.update_mode == "auto"
-    assert item.md_sync_mode == "enhanced"
+    assert item.md_sync_mode == "native"
     assert item.is_test is False
     assert item.last_run_at is None
 

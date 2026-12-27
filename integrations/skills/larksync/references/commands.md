@@ -54,7 +54,7 @@ macOS 路径示例 `/Users/alice/Knowledge/Feishu`。请替换示例路径和 to
 | base_path | Markdown 资源路径基准，绝对路径 |
 | sync_mode | download_only / upload_only / bidirectional |
 | update_mode | auto / partial / full |
-| md_sync_mode | download_only / enhanced / doc_only；新建时按方向默认选择 |
+| md_sync_mode | 新任务仅下载用 download_only，允许上传默认 native。旧版 enhanced 与 doc_only 仅决定已有在线文档是否保留镜像。新 MD 按普通文件上传 |
 | delete_policy | off / safe / strict；新建默认 off |
 | delete_grace_minutes | 非负整数 |
 | enabled / is_test | JSON true / false |

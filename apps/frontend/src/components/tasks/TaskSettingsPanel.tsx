@@ -125,11 +125,7 @@ export function TaskSettingsPanel({
                       ? "border-[#3370ff] bg-[#eef5ff] text-[#3370ff]"
                       : "border-[#d7e4f5] bg-white text-[#334762] hover:border-[#bfd8ff] hover:bg-[#f8fbff]",
                   )}
-                  onClick={() => {
-                    updateDraft("syncMode", value);
-                    if (value === "download_only") updateDraft("mdSyncMode", "download_only");
-                    else if (draft.mdSyncMode === "download_only") updateDraft("mdSyncMode", "enhanced");
-                  }}
+                  onClick={() => updateDraft("syncMode", value)}
                   type="button"
                 >
                   <Icon className="mt-0.5 h-4 w-4 shrink-0" />
@@ -156,15 +152,17 @@ export function TaskSettingsPanel({
                 <label className="block">
                   <span className="mb-1.5 block text-xs font-medium text-[#52657a]">MD 上传模式</span>
                   <select className="h-9 w-full rounded-lg border border-[#c9d8ec] bg-white px-3 text-xs text-[#334762] outline-none focus:border-[#3370ff]" value={draft.mdSyncMode} onChange={(event) => updateDraft("mdSyncMode", event.target.value as TaskSettingsDraft["mdSyncMode"])}>
-                    <option value="enhanced">增强 MD 上传</option>
+                    <option value="native">原样同步 MD</option>
+                    <option value="enhanced">原样同步并保留已有云文档的 MD 镜像</option>
                     <option value="download_only">MD 仅下载</option>
-                    <option value="doc_only">仅云文档上传</option>
+                    <option value="doc_only">兼容旧任务 · 已有云文档不建镜像</option>
                   </select>
+                  <span className="mt-1 block text-[11px] text-[#52657a]">已有云文档沿用原绑定。新 MD 不自动转换。</span>
                 </label>
               ) : (
                 <div className="rounded-lg border border-dashed border-[#c9d8ec] bg-[#f8fbff] px-3 py-2.5">
                   <p className="text-xs font-medium text-[#334762]">MD 上传模式不适用</p>
-                  <p className="mt-1 text-[11px] leading-4 text-[#52657a]">{draft.pathSyncRules.some((rule) => syncModeSupportsUpload(rule.sync_mode)) ? "独立规则允许上传的 Markdown 将作为飞书文档写入。" : "当前任务为仅下载，不会写入云端。"}</p>
+                  <p className="mt-1 text-[11px] leading-4 text-[#52657a]">{draft.pathSyncRules.some((rule) => syncModeSupportsUpload(rule.sync_mode)) ? "独立规则放行的新 MD 按原文件上传，已有云文档保留原绑定。" : "当前任务为仅下载，不会写入云端。"}</p>
                 </div>
               )}
             </div>

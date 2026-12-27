@@ -6,7 +6,7 @@ import {
 } from "../../lib/constants";
 import { cn } from "../../lib/utils";
 import { IconArrowDown, IconArrowRightLeft, IconArrowUp } from "../Icons";
-import type { CloudSelection } from "../../types";
+import type { MdSyncMode, CloudSelection } from "../../types";
 import { Switch } from "../ui/switch";
 
 type NewTaskStrategyStepProps = {
@@ -17,14 +17,14 @@ type NewTaskStrategyStepProps = {
   selectedCloud: CloudSelection | null;
   taskSyncMode: string;
   taskUpdateMode: string;
-  taskMdSyncMode: "enhanced" | "download_only" | "doc_only";
+  taskMdSyncMode: MdSyncMode;
   taskDeletePolicy: "off" | "safe" | "strict";
   taskDeleteGraceMinutes: string;
   taskEnabled: boolean;
   error: string | null;
   onTaskSyncModeChange: (value: string) => void;
   onTaskUpdateModeChange: (value: string) => void;
-  onTaskMdSyncModeChange: (value: "enhanced" | "download_only" | "doc_only") => void;
+  onTaskMdSyncModeChange: (value: MdSyncMode) => void;
   onTaskDeletePolicyChange: (value: "off" | "safe" | "strict") => void;
   onTaskDeleteGraceMinutesChange: (value: string) => void;
   onTaskEnabledChange: (value: boolean) => void;
@@ -72,14 +72,7 @@ export function NewTaskStrategyStep({
                   ? "border-[#3370ff]/45 bg-[#eef5ff] text-[#3370ff]"
                   : "border-[#d7e4f5] bg-white text-[#6b7f96] hover:border-[#bfd8ff] hover:bg-[#f6faff]"
               )}
-              onClick={() => {
-                onTaskSyncModeChange(value);
-                if (value === "download_only") {
-                  onTaskMdSyncModeChange("download_only");
-                } else if (taskMdSyncMode === "download_only") {
-                  onTaskMdSyncModeChange("enhanced");
-                }
-              }}
+              onClick={() => onTaskSyncModeChange(value)}
               type="button"
             >
               <Icon className="h-5 w-5" />
@@ -123,22 +116,17 @@ export function NewTaskStrategyStep({
         <label className="mb-1.5 block text-xs font-medium text-[#52657a]">MD 上传模式</label>
         {taskUploadEnabled ? (
           <>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               {[
                 {
-                  value: "enhanced",
-                  label: "增强 MD 上传",
-                  desc: "上传云文档并维护云端 MD 副本",
+                  value: "native",
+                  label: "原样同步 MD",
+                  desc: "新建 MD 保存为飞书普通文件，保留原始格式与引用",
                 },
                 {
                   value: "download_only",
                   label: "MD 仅下载",
                   desc: "仅云端下行，不执行本地 MD 上行",
-                },
-                {
-                  value: "doc_only",
-                  label: "仅云文档上传",
-                  desc: "仅更新云文档，不保留云端 MD 副本",
                 },
               ].map(({ value, label, desc }) => (
                 <button
@@ -150,7 +138,7 @@ export function NewTaskStrategyStep({
                       : "border-[#d7e4f5] bg-white text-[#6b7f96] hover:border-[#bfd8ff] hover:bg-[#f6faff]"
                   )}
                   onClick={() =>
-                    onTaskMdSyncModeChange(value as "enhanced" | "download_only" | "doc_only")
+                    onTaskMdSyncModeChange(value as MdSyncMode)
                   }
                   type="button"
                 >
@@ -159,11 +147,9 @@ export function NewTaskStrategyStep({
                 </button>
               ))}
             </div>
-            {taskMdSyncMode === "doc_only" ? (
-              <p className="mt-2 text-[11px] text-[#b45309]">
-                提示：仅云文档上传会经历 Markdown 转换，复杂内容可能存在格式损耗风险。
-              </p>
-            ) : null}
+            <p className="mt-2 text-[11px] leading-5 text-[#52657a]">
+              已绑定的飞书云文档仍对应本地 MD。新文件不会自动转换，也不会额外生成镜像。
+            </p>
           </>
         ) : (
           <div className="rounded-xl border border-dashed border-[#c9d8ec] bg-white px-4 py-3 text-xs text-[#6b7f96]">

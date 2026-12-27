@@ -123,7 +123,7 @@ class ProblemFileVerificationService:
             return None
         root = Path(task.local_path).expanduser().resolve()
         path = (root / problem.object_path.replace("\\", "/")).resolve()
-        if not path.is_relative_to(root) or path.suffix.lower() == ".md" or not path.is_file():
+        if not path.is_relative_to(root) or not path.is_file():
             return None
         ignored = json.loads(task.ignored_subpaths or "[]")
         task_item = SyncTaskItem(
@@ -132,8 +132,12 @@ class ProblemFileVerificationService:
             cloud_folder_name=task.cloud_folder_name, base_path=task.base_path,
             sync_mode=task.sync_mode, update_mode=task.update_mode, enabled=task.enabled,
             created_at=task.created_at, updated_at=task.updated_at, ignored_subpaths=ignored,
+            md_sync_mode=task.md_sync_mode,
             path_sync_rules=[PathSyncRule.model_validate(item) for item in json.loads(task.path_sync_rules or "[]")],
         )
+        if (path.suffix.lower() == ".md" and task.md_sync_mode == "download_only"
+                and task.sync_mode != "download_only"):
+            return None
         ignore_hidden = self._ignore_hidden_cache_paths
         if ignore_hidden is None:
             ignore_hidden = ConfigManager.get().config.ignore_hidden_cache_paths
