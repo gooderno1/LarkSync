@@ -37,6 +37,7 @@ describe("文件工作区", () => {
   it("先查看再另存，恢复原文件必须单独确认且携带完整版本号与双侧哈希", async () => {
     const requests = setup();
     fireEvent.click(await screen.findByText("draft.md"));
+    fireEvent.click(await screen.findByRole("button",{name:"版本历史"}));
     fireEvent.click(await screen.findByRole("button", {name: "比较"}));
     expect((await screen.findByText(/-old/)).textContent).toContain("+new");
     fireEvent.click(screen.getByRole("button",{name:"另存副本"}));
@@ -55,6 +56,7 @@ describe("文件工作区", () => {
   it("在线文档副本不显示原位覆盖", async () => {
     setup("docx");
     fireEvent.click(await screen.findByText("draft.md"));
+    fireEvent.click(await screen.findByRole("button",{name:"版本历史"}));
     fireEvent.click(await screen.findByRole("button", {name:"比较"}));
     await screen.findByRole("button",{name:"另存副本"});
     expect(screen.queryByText("恢复到原文件")).toBeNull();

@@ -7,12 +7,15 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.api import sync_tasks as sync
 from src.services.collaboration import Action as CollaborationAction
 from src.services.collaboration import Collaboration, CollaborationReport
+from src.services.docx_service import DocxService
+from src.services.drive_service import DriveService
 from src.services.feishu_client import FeishuClient, cloud_root_scope
+from src.services.file_downloader import FileDownloader
 from src.services.file_versions import (
     Comparison,
     FileVersions,
@@ -22,8 +25,11 @@ from src.services.file_versions import (
 from src.services.file_workspace import FileWorkspace, Selection, WorkspaceError
 from src.services.import_task_service import ImportTaskService
 from src.services.legacy_documents import Decision, LegacyDocuments, Review
+from src.services.reference_graph import WorksetReport
 from src.services.sync_link_service import stream_task_links
 from src.services.transfer_guard import LocalChangeError
+from src.services.workset_archive import Mode, PinEntry, Recovery
+from src.services.worksets import CloudProof, Worksets
 
 router = APIRouter(prefix="/sync/tasks/{task_id}/files", tags=["files"])
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -171,6 +177,57 @@ async def review_document(task_id: str, req: LegacyRequest) -> Review:
         finally:
             for service in runtime.owned_services:
                 await service.close()
+
+
+class ProofRequest(Selection):
+    proof: Digest
+
+
+class PinRequest(ProofRequest):
+    mode: Mode
+
+
+class RecoveryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: Digest
+
+
+@router.post("/references")
+async def references(task_id: str, req: Selection) -> WorksetReport:
+    async with workspace(task_id, exclusive=True, recovery=True) as ws:
+        return await Worksets(ws).inspect(await ws.resolve(req.path, req.binding))
+
+
+@router.post("/verify-references")
+async def verify_references(task_id: str, req: ProofRequest) -> WorksetReport:
+    async with workspace(task_id, exclusive=True, recovery=True) as ws:
+        bound = await ws.resolve(req.path, req.binding)
+        client = FeishuClient()
+        try:
+            proof = CloudProof(
+                DriveService(client=client), FileDownloader(client=client), DocxService(client=client)
+            )
+            return await Worksets(ws).verify(bound, req.proof, proof)
+        finally:
+            await client.close()
+
+
+@router.post("/pin")
+async def pin(task_id: str, req: PinRequest) -> PinEntry:
+    async with workspace(task_id, exclusive=True, recovery=True) as ws:
+        return await Worksets(ws).pin(await ws.resolve(req.path, req.binding), req.proof, mode=req.mode)
+
+
+@router.get("/pins")
+async def pins(task_id: str) -> list[PinEntry]:
+    async with workspace(task_id, recovery=True) as ws:
+        return await Worksets(ws).listing()
+
+
+@router.post("/recover")
+async def recover(task_id: str, req: RecoveryRequest) -> Recovery:
+    async with workspace(task_id, exclusive=True, recovery=True) as ws:
+        return await Worksets(ws).restore(req.id)
 
 
 class CollaborationRequest(Selection):

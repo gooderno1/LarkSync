@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { apiFetchForAccount } from "../../lib/api";
 import { CollaborationPanel } from "./CollaborationPanel";
 import { LegacyReview } from "./LegacyReview";
+import { FileWorksets, PinnedFiles } from "./FileWorksets";
 import { FileHistory } from "./FileHistory";
 import { surfaceButton, type WorkspaceFile, type WorkspaceScope } from "./workspaceApi";
 
@@ -16,7 +17,7 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
   const [offset, setOffset] = useState(0);
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState("");
-  const [tool, setTool] = useState<"history" | "collaboration">("history");
+  const [tool, setTool] = useState<"overview" | "history" | "collaboration" | "worksets" | "pins">("overview");
   const [selected, setSelected] = useState<WorkspaceFile>();
   const [busy, setBusy] = useState(false);
   const dialog = useRef<HTMLDivElement>(null);
@@ -58,13 +59,17 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
     }
     setSelected(fresh.data?.items.find(row => row.path === selected?.path));
   };
+  const openPins = () => { setTool("pins"); setSelected(undefined); setResult(""); };
   const paginate = (value: number) => { setSelected(undefined); setOffset(value); };
   return createPortal(
     <div className="fixed inset-0 z-50 grid place-items-center bg-[#102033]/35 p-4 backdrop-blur-sm">
       <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby="workspace-title" className="flex [color-scheme:light] h-[min(760px,90vh)] w-full max-w-[1100px] flex-col overflow-hidden rounded-2xl bg-white text-sm text-[#102033] shadow-xl">
         <header className="flex items-center justify-between border-b border-[#d7e4f5] px-5 py-4">
           <h2 id="workspace-title" className="font-semibold">文件与版本</h2>
-          <button type="button" className={surfaceButton} disabled={busy} onClick={onClose}>关闭</button>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className={surfaceButton + " aria-pressed:bg-[#e7f0ff]"} aria-pressed={tool === "pins"} disabled={busy} onClick={openPins}>本机归档</button>
+            <button type="button" className={surfaceButton} disabled={busy} onClick={onClose}>关闭</button>
+          </div>
         </header>
         <div className="grid min-h-0 flex-1 grid-rows-[minmax(140px,36%)_1fr] sm:grid-cols-[minmax(230px,30%)_1fr] sm:grid-rows-1">
           <aside className="flex min-h-0 flex-col gap-3 border-r border-[#d7e4f5] bg-[#f6f9fd] p-3">
@@ -78,7 +83,7 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
               {list.error && <p role="alert">{list.error.message}</p>}
               {list.data?.items.length === 0 && <p className="p-2 text-xs text-[#52657a]">没有匹配的已同步文件</p>}
               {list.data?.items.map(row =>
-                <button type="button" className="block w-full rounded-lg border border-transparent p-2 text-left hover:bg-white aria-pressed:border-[#bfd3ee] aria-pressed:bg-white" key={row.binding} aria-pressed={selected?.binding === row.binding} disabled={busy} onClick={() => { setResult(""); setTool("history"); setSelected(row); }}>
+                <button type="button" className="block w-full rounded-lg border border-transparent p-2 text-left hover:bg-white aria-pressed:border-[#bfd3ee] aria-pressed:bg-white" key={row.binding} aria-pressed={selected?.binding === row.binding} disabled={busy} onClick={() => { setResult(""); setTool("overview"); setSelected(row); }}>
                   <span className="block break-all font-medium">{row.path}</span>
                   <span className="text-xs text-[#52657a]">{row.kind === "file" ? "普通文件" : "在线文档"}{row.via_shortcut && " · 快捷方式只读"}{row.pair_role === "retained" && " · 保留原件"}{row.pair_role === "copy" && " · 独立协作稿"}{row.pair_role === "active" && " · 协作中"}{row.review_pending && <strong className="ml-2 text-amber-700">待核对</strong>}</span>
                 </button>)}
@@ -89,17 +94,25 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
             </div>}
           </aside>
           <section className="min-w-0 overflow-y-auto px-5 py-4">
-            {selected ? <div key={selected.binding}>
+            {tool === "pins" ? <PinnedFiles accountId={accountId} taskId={taskId} setBusy={setBusy} /> : selected ? <div key={selected.binding}>
               <h3 className="mb-4 break-all font-semibold">{selected.path}</h3>
-              {canCollaborate && <nav aria-label="文件操作" className="mb-4 flex flex-wrap gap-2 border-b border-[#d7e4f5] pb-3">
+              <nav aria-label="文件操作" className="mb-4 flex flex-wrap gap-2 border-b border-[#d7e4f5] pb-3">
                 <button type="button" className={surfaceButton + " aria-pressed:bg-[#e7f0ff] aria-pressed:text-[#2456d6]"} disabled={busy} aria-pressed={tool === "history"} onClick={() => setTool("history")}>版本历史</button>
-                <button type="button" className={surfaceButton + " aria-pressed:bg-[#e7f0ff] aria-pressed:text-[#2456d6]"} disabled={busy} aria-pressed={tool === "collaboration"} onClick={() => setTool("collaboration")}>飞书协作</button>
-              </nav>}
-              {tool === "collaboration" && canCollaborate ?
+                {canCollaborate && <button type="button" className={surfaceButton + " aria-pressed:bg-[#e7f0ff] aria-pressed:text-[#2456d6]"} disabled={busy} aria-pressed={tool === "collaboration"} onClick={() => setTool("collaboration")}>飞书协作</button>}
+                <button type="button" className={surfaceButton + " aria-pressed:bg-[#e7f0ff] aria-pressed:text-[#2456d6]"} disabled={busy} aria-pressed={tool === "worksets"} onClick={() => setTool("worksets")}>引用与归档</button>
+              </nav>
+              {tool === "worksets" ? <FileWorksets file={selected} accountId={accountId} taskId={taskId} setBusy={setBusy} openPins={openPins} /> :
+                tool === "collaboration" && canCollaborate ?
                 <CollaborationPanel file={selected} accountId={accountId} taskId={taskId} setBusy={setBusy} refresh={refresh} /> : <>
               {selected.pair_role === "retained" && <p className="mb-3 text-xs">原件和旧分享链接已保留。请从原路径的「飞书协作」撤回切换。</p>}
               {selected.review_pending && <LegacyReview accountId={accountId} taskId={taskId} file={selected} setBusy={setBusy} onDone={message => { setSelected(undefined); setResult(message); void list.refetch(); }} />}
-              <FileHistory accountId={accountId} taskId={taskId} file={selected} setBusy={setBusy} />
+              {tool === "history" ? <FileHistory accountId={accountId} taskId={taskId} file={selected} setBusy={setBusy} /> :
+                <section className="space-y-2 rounded-xl border border-[#d7e4f5] bg-[#f6f9fd] p-4 text-xs leading-5 text-[#34475f]">
+                  <h4 className="text-sm font-semibold">{selected.kind === "file" ? "普通文件" : "飞书在线文档的本地副本"}</h4>
+                  <p>「引用与归档」可以离线核验本地内容、固定当前文件或完整工作集。</p>
+                  <p>「版本历史」可查看本机保护副本{selected.kind === "file" && "，同时读取飞书的历史版本"}。</p>
+                  {canCollaborate && <p>「飞书协作」会联网核对文件。创建、切换和撤回都需要确认。</p>}
+                </section>}
               </>}
             </div> : <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
               {result && <p className="mb-4 select-text break-all rounded-lg bg-emerald-50 p-3 text-emerald-900" role="status">{result}</p>}

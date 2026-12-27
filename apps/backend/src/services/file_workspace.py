@@ -260,8 +260,8 @@ class FileWorkspace:
 
         return projected_download_scope(authorize)
 
-    def protected_storage(self, bound: BoundFile) -> Path:
-        root = history_dir(self.task.id, bound.path)
+    def protected_storage(self, bound: BoundFile | None = None) -> Path:
+        root = history_dir(self.task.id, bound.path if bound else self.root)
         # Check the storage tree itself as well as any nested task or redirected directory.
         area = root.parent.resolve()
         if any(
