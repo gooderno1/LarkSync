@@ -32,6 +32,15 @@ class FileDownloader:
         url = f"{self._base_url}/open-apis/drive/v1/files/{file_token}/download"
         return await self._download_to_path(url, file_name, target_dir, mtime)
 
+    async def download_version(
+        self, file_token: str, version: str, target_dir: Path, file_name: str,
+    ) -> Path:
+        from urllib.parse import urlencode
+
+        params = urlencode({"version": version})
+        url = f"{self._base_url}/open-apis/drive/v1/files/{file_token}/download?{params}"
+        return await self._download_to_path(url, file_name, target_dir, 0)
+
     async def download_exported_file(
         self,
         file_token: str,

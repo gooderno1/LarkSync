@@ -26,6 +26,7 @@ from src.api import (
     sync_router,
     watcher_router,
 )
+from src.api.file_workspace import router as file_workspace_router
 from src.api.sync_tasks import (
     event_store,
     runner as sync_runner,
@@ -433,6 +434,7 @@ def create_app(
     app.include_router(watcher_router)
     app.include_router(events_router)
     app.include_router(sync_router)
+    app.include_router(file_workspace_router)
     app.include_router(system_router)
 
     @app.get("/tray/status", tags=["tray"])

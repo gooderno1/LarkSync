@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from src.core.sync_path_policy import in_protected_history
+
 if TYPE_CHECKING:
     from src.services.sync_task_service import SyncTaskItem
 
@@ -28,6 +30,8 @@ def resource_scope(task: SyncTaskItem):
 
 
 def allows_resource_upload(path: Path, task: SyncTaskItem | None = None) -> bool:
+    if in_protected_history(path):
+        return False
     task = _resource_task.get() or task
     if task is None:
         return True
@@ -127,6 +131,8 @@ def _mode_for_key(task: SyncTaskItem, relative: str | None) -> str:
 
 
 def path_supports_direction(task: SyncTaskItem, path: Path, direction: SyncDirection) -> bool:
+    if in_protected_history(path):
+        return False
     relative = _relative_key(task, path)
     if direction == "upload" and path.suffix.casefold() == ".md" and task.sync_mode != "download_only":
         if task.md_sync_mode == "download_only":

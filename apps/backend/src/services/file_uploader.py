@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import zlib
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,11 +36,13 @@ class FileUploader:
         base_url: str | None = None,
         simple_upload_limit: int = 20 * 1024 * 1024,
         session_maker: async_sessionmaker[AsyncSession] | None = None,
+        before_commit: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._client = client or FeishuClient()
         self._base_url = (base_url or current_open_base_url()).rstrip("/")
         self._simple_upload_limit = simple_upload_limit
         self._session_maker = session_maker
+        self._before_commit = before_commit
 
     async def publish_snapshot(
         self, file_path: Path, parent_node: str, *, existing_token: str | None = None,
@@ -112,6 +115,8 @@ class FileUploader:
         if existing_token:
             data["file_token"] = existing_token
         files = {"file": (path.name, file_bytes)}
+        if self._before_commit:
+            await self._before_commit()
         response = await self._request_json(
             "POST",
             f"{self._base_url}/open-apis/drive/v1/files/upload_all",
@@ -134,6 +139,8 @@ class FileUploader:
         }
         if existing_token:
             prepare_payload["file_token"] = existing_token
+        if self._before_commit:
+            await self._before_commit()
         prepare = await self._request_json(
             "POST",
             f"{self._base_url}/open-apis/drive/v1/files/upload_prepare",
@@ -172,6 +179,8 @@ class FileUploader:
         if seq != int(block_num):
             raise FileUploadError("分片数量不一致，未提交文件")
         finish_payload = {"upload_id": upload_id, "block_num": block_num}
+        if self._before_commit:
+            await self._before_commit()
         finish = await self._request_json(
             "POST",
             f"{self._base_url}/open-apis/drive/v1/files/upload_finish",
@@ -207,6 +216,8 @@ class FileUploader:
             await session.commit()
 
     async def _request_json(self, method: str, url: str, **kwargs) -> dict[str, Any]:
+        if self._before_commit:
+            kwargs["before_retry"] = self._before_commit
         response = await self._client.request_with_retry(method, url, **kwargs)
         try:
             response.raise_for_status()

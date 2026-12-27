@@ -191,7 +191,7 @@ class SyncLinkService:
         session_maker = self._session_maker or get_session_maker()
         stmt = select(SyncLink).where(
             SyncLink.account_id == self._account_id(), SyncLink.task_id == task_id,
-        ).execution_options(yield_per=batch_size)
+        ).order_by(SyncLink.local_path).execution_options(yield_per=batch_size)
         async with session_maker() as session:
             result = await session.stream_scalars(stmt)
             try:

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
+import { FileWorkspace } from "../components/tasks/FileWorkspace";
 import { TaskSettingsModal } from "../components/tasks/TaskSettingsModal";
 import { confirm } from "../components/ui/confirm-dialog";
 import { useToast } from "../components/ui/toast";
@@ -286,6 +287,7 @@ export function TaskDetailPage({ taskId, onBack, showcase }: TaskDetailPageProps
     initialShowcaseTask ? TASK_PAGE_SHOWCASE_STATUS[initialShowcaseTask.id] : undefined,
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
   const liveTask = tasks.find((item) => item.id === taskId) || null;
   const task = showcaseMode ? showcaseTask : liveTask;
   const sourceStatus = showcaseMode ? showcaseStatus : statusMap[taskId];
@@ -513,7 +515,10 @@ export function TaskDetailPage({ taskId, onBack, showcase }: TaskDetailPageProps
           </section>
 
           <section data-task-detail-inspector-card="actions" className="shrink-0 rounded-lg border border-[#d7e4f5] bg-white p-3 shadow-[0_8px_24px_rgba(51,112,255,0.04)]">
-            <h2 className="text-[15px] font-semibold text-[#102033]">任务操作</h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-[15px] font-semibold text-[#102033]">任务操作</h2>
+              {!showcaseMode && accountId && <button type="button" className="text-xs font-semibold text-[#3370ff] hover:underline" onClick={() => setFilesOpen(true)}>文件与版本 ›</button>}
+            </div>
             <div className="mt-2.5 grid grid-cols-2 gap-2">
               <button className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-[#bfd3ee] text-xs font-semibold text-[#3370ff] hover:bg-[#eef5ff]" disabled={health.isRunning} onClick={handleRunTask} type="button"><IconPlay className="h-3.5 w-3.5" />立即同步</button>
               <button className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-[#bfd3ee] text-xs font-semibold text-[#3370ff] hover:bg-[#eef5ff]" onClick={handleToggleTask} type="button"><IconPause className="h-3.5 w-3.5" />{task.enabled ? "暂停任务" : "启用任务"}</button>
@@ -550,6 +555,9 @@ export function TaskDetailPage({ taskId, onBack, showcase }: TaskDetailPageProps
         </aside>
       </div>
 
+      {filesOpen && !showcaseMode && accountId && (
+        <FileWorkspace key={JSON.stringify([accountId,taskId])} taskId={taskId} accountId={accountId} onClose={() => setFilesOpen(false)} />
+      )}
       {settingsOpen ? (
         <TaskSettingsModal
           task={task}

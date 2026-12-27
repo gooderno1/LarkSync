@@ -1,0 +1,213 @@
+"""Task-scoped, opaque file selections shared by history and collaboration."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.core.account_context import current_account_id
+from src.core.sync_path_policy import should_ignore_sync_path
+from src.db.models import LEGACY_ACCOUNT_ID
+from src.services.drive_service import DriveFile, DriveService
+from src.services.sync_link_service import (
+    SyncLinkItem,
+    SyncLinkService,
+    stream_task_links,
+)
+from src.services.sync_path_mode import PathSyncRule
+from src.services.sync_task_service import SyncTaskItem
+from src.services.transfer_guard import history_dir
+
+
+class WorkspaceError(RuntimeError):
+    """Safe for the local UI. Never include tokens, response bodies or URLs."""
+
+
+class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=4096)
+    binding: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class FileRow(Selection):
+    kind: str
+
+
+@dataclass(frozen=True)
+class BoundFile:
+    path: Path
+    relative: str
+    binding: str
+    link: SyncLinkItem
+
+
+def checked_path(root: Path, relative: str) -> Path:
+    try:
+        normalized = PathSyncRule(path=relative, kind="file", sync_mode="bidirectional").path
+    except ValueError as exc:
+        raise WorkspaceError("请使用任务内的相对路径") from exc
+    if normalized != relative or not root.is_absolute():
+        raise WorkspaceError("文件路径不规范")
+    path = root
+    for part in ["", *normalized.split("/")]:
+        path = path / part
+        if (
+            part
+            and os.name == "nt"
+            and (
+                part.endswith((" ", "."))
+                or (os.path.isreserved(part) if hasattr(os.path, "isreserved") else Path(part).is_reserved())
+            )
+        ):
+            raise WorkspaceError("不支持特殊文件路径")
+        try:
+            attrs = path.lstat()
+        except FileNotFoundError:
+            continue
+        if (
+            stat.S_ISLNK(attrs.st_mode)
+            or getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise WorkspaceError("不支持链接或重解析目录")
+    if not path.resolve().is_relative_to(root.resolve()) or (path.exists() and not path.is_file()):
+        raise WorkspaceError("文件不在任务目录内")
+    return path
+
+
+async def cloud_children(drive: DriveService, folder: str) -> list[DriveFile]:
+    seen: set[str] = set()
+    token = None
+    result = []
+    while True:
+        page = await drive.list_files(folder, page_token=token)
+        result.extend(page.files)
+        if not page.has_more:
+            return result
+        token = page.next_page_token
+        if not token or token in seen:
+            raise WorkspaceError("云端清单不完整，已停止操作")
+        seen.add(token)
+
+
+class FileWorkspace:
+    def __init__(
+        self,
+        task: SyncTaskItem,
+        links: SyncLinkService,
+        *,
+        ignore_hidden: bool = True,
+        roots: tuple[Path, ...] = (),
+    ):
+        self.task = task
+        self.links = links
+        self.root = Path(task.local_path)
+        self.ignore_hidden = ignore_hidden
+        self.roots = (*roots, self.root)
+        if task.account_id != (current_account_id() or LEGACY_ACCOUNT_ID):
+            raise WorkspaceError("请重新选择当前账号的任务")
+
+    def row(self, link: SyncLinkItem) -> FileRow | None:
+        if (
+            link.account_id != self.task.account_id
+            or link.task_id != self.task.id
+            or link.cloud_type not in {"file", "doc", "docx"}
+            or not link.cloud_token
+        ):
+            return None
+        path = Path(link.local_path)
+        if should_ignore_sync_path(
+            task_root=self.root,
+            path=path,
+            ignored_subpaths=self.task.ignored_subpaths,
+            ignore_hidden_cache_paths=self.ignore_hidden,
+        ):
+            return None
+        relative = path.relative_to(self.root).as_posix()
+        identity = "\0".join(
+            [
+                self.task.account_id,
+                self.task.id,
+                str(self.root),
+                self.task.cloud_folder_token,
+                relative,
+                link.cloud_type,
+                link.cloud_token,
+                link.cloud_parent_token or "",
+            ]
+        )
+        return FileRow(
+            path=relative, binding=hashlib.sha256(identity.encode()).hexdigest(), kind=link.cloud_type
+        )
+
+    async def search(self, query: str, offset: int, limit: int) -> dict:
+        rows = []
+        index = 0
+        async for link in stream_task_links(self.links, self.task.id):
+            if query.casefold() not in link.local_path.casefold():
+                continue
+            row = self.row(link)
+            if not row or query.casefold() not in row.path.casefold():
+                continue
+            if index >= offset:
+                if len(rows) == limit:
+                    return {"items": rows, "has_more": True}
+                rows.append(row)
+            index += 1
+        return {"items": rows, "has_more": False}
+
+    async def resolve(self, relative: str, binding: str) -> BoundFile:
+        path = checked_path(self.root, relative)
+        link = await self.links.get_by_local_path(str(path))
+        row = self.row(link) if link else None
+        if not link or not row or row.binding != binding or row.path != relative:
+            raise WorkspaceError("文件映射已变化，请刷新列表后重新选择")
+        return BoundFile(path, relative, binding, link)
+
+    async def confirm_member(self, drive: DriveService, bound: BoundFile) -> str:
+        """Rewalk from the allowed root. A stale link alone cannot authorize writes."""
+        from src.services.path_sanitizer import sanitize_filename
+
+        parent = self.task.cloud_folder_token
+        for name in bound.relative.split("/")[:-1]:
+            matches = [
+                item.token
+                for item in await cloud_children(drive, parent)
+                if item.type == "folder" and sanitize_filename(item.name) == name
+            ]
+            if len(matches) != 1:
+                raise WorkspaceError("无法唯一确认云端所在目录，请重新同步")
+            parent = matches[0]
+        if bound.link.cloud_parent_token and parent != bound.link.cloud_parent_token:
+            raise WorkspaceError("映射的云端父目录已改变，请重新同步")
+        members = await cloud_children(drive, parent)
+        if not any(
+            item.token == bound.link.cloud_token
+            and item.type == bound.link.cloud_type
+            and (not item.parent_token or item.parent_token == parent)
+            and (item.type != "file" or sanitize_filename(item.name) == bound.path.name)
+            for item in members
+        ):
+            raise WorkspaceError("对象已移动或不在任务目录内，未写入")
+        return parent
+
+    def protected_storage(self, bound: BoundFile) -> Path:
+        root = history_dir(self.task.id, bound.path)
+        # Check the storage tree itself as well as any nested task or redirected directory.
+        area = root.parent.resolve()
+        if any(
+            area.is_relative_to(path.resolve()) or path.resolve().is_relative_to(area) for path in self.roots
+        ):
+            raise WorkspaceError("恢复区与同步目录重叠，请先核对任务目录")
+        checked_path(root.parent, root.name + "/recovered/.probe")
+        return root
+
+    def recovery_folder(self, bound: BoundFile) -> Path:
+        root = self.protected_storage(bound) / "recovered"
+        root.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix="restore-", dir=root))

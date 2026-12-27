@@ -44,6 +44,16 @@ def is_hidden_or_cache_relative_path(relative: Path) -> bool:
     return False
 
 
+def in_protected_history(path: Path) -> bool:
+    # Keep the fast path free of filesystem calls for large task scans.
+    if "history" not in {part.casefold() for part in path.parts}:
+        return False
+    from src.core.paths import data_dir
+
+    folder = data_dir() / "history"
+    return path.is_relative_to(folder) or path.resolve().is_relative_to(folder.resolve())
+
+
 def should_ignore_sync_path(
     *,
     task_root: str | Path,
@@ -57,7 +67,7 @@ def should_ignore_sync_path(
         relative = path.relative_to(Path(task_root))
     except ValueError:
         return True
-    if is_temporary_local_name(relative.name):
+    if is_temporary_local_name(relative.name) or in_protected_history(path):
         return True
     lowered = {part.lower() for part in relative.parts}
     if (

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from src.api.sync_task_models import (
     LogFileEntry,
@@ -51,6 +51,16 @@ runner = SyncTaskRunner(task_service=service, check_state_service=check_state_se
 event_store = SyncEventStore()
 run_event_service = SyncRunEventService()
 run_service = SyncRunService()
+
+
+async def _task_edit(task_id: str):
+    if task_id in runner._workspace_tasks or task_id in runner._editing_tasks:
+        raise HTTPException(status_code=409, detail="请等待当前文件操作或任务修改完成")
+    runner._editing_tasks.add(task_id)
+    try:
+        yield
+    finally:
+        runner._editing_tasks.discard(task_id)
 
 
 def _enforce_task_runtime(
@@ -198,7 +208,7 @@ async def create_task(payload: SyncTaskCreateRequest) -> SyncTaskResponse:
     return SyncTaskResponse.from_item(item)
 
 
-@router.patch("/tasks/{task_id}", response_model=SyncTaskResponse)
+@router.patch("/tasks/{task_id}", response_model=SyncTaskResponse, dependencies=[Depends(_task_edit)])
 async def update_task(task_id: str, payload: SyncTaskUpdateRequest) -> SyncTaskResponse:
     should_restart = _task_update_requires_restart(payload)
     current = await service.get_task(task_id)
@@ -246,7 +256,7 @@ async def update_task(task_id: str, payload: SyncTaskUpdateRequest) -> SyncTaskR
     return SyncTaskResponse.from_item(item)
 
 
-@router.delete("/tasks/{task_id}")
+@router.delete("/tasks/{task_id}", dependencies=[Depends(_task_edit)])
 async def delete_task(task_id: str) -> dict:
     if await service.get_task(task_id) is None:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -261,7 +271,7 @@ async def delete_task(task_id: str) -> dict:
     return {"status": "deleted"}
 
 
-@router.post("/tasks/{task_id}/reset-links")
+@router.post("/tasks/{task_id}/reset-links", dependencies=[Depends(_task_edit)])
 async def reset_task_links(task_id: str) -> dict:
     """清除指定任务的所有同步映射（SyncLink），用于修复上传位置错误等问题。
 

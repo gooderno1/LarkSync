@@ -7,7 +7,7 @@ import os
 import re
 import time
 import uuid
-from contextlib import suppress
+from contextlib import suppress, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Literal
@@ -171,6 +171,9 @@ class SyncTaskRunner:
         self._pending_uploads: dict[str, dict[str, float]] = {}
         self._upload_quiet_window_seconds = 2.0
         self._running_tasks: set[str] = set()
+        self._workspace_tasks: set[str] = set()
+        self._executing_tasks: set[str] = set()
+        self._editing_tasks: set[str] = set()
         self._run_summary_write_lock = asyncio.Lock()
         self._task_meta: dict[str, SyncTaskItem] = {}
         self._pending_restarts: dict[str, SyncTaskItem] = {}
@@ -296,6 +299,46 @@ class SyncTaskRunner:
     def _cloud_folder_cache(self, value: dict[tuple[str, str], str]) -> None:
         self._cloud_folder_service.replace_cache(value)
 
+    def _release_run(self, task_id: str) -> None:
+        self._running_tasks.discard(task_id)
+        pending = self._pending_restarts.pop(task_id, None)
+        if pending and pending.enabled:
+            self.start_task(pending)
+
+    def _reap_unstarted(self, task_id: str, job: asyncio.Task) -> None:
+        # Cancellation before the coroutine's first turn skips its finally block.
+        if self._tasks.get(task_id) is job:
+            self._tasks.pop(task_id, None)
+            self._release_run(task_id)
+
+    @contextmanager
+    def _execution(self, task_id: str):
+        """Only the actual worker may release its slot, including on cleanup errors."""
+        self._executing_tasks.add(task_id)
+        self._running_tasks.add(task_id)
+        try:
+            yield
+        finally:
+            if self._tasks.get(task_id) is asyncio.current_task():
+                self._tasks.pop(task_id, None)
+            self._executing_tasks.discard(task_id)
+            self._release_run(task_id)
+
+    @contextmanager
+    def file_operation(self, task_id: str):
+        """Use the same event-loop gate as scheduled runs and conflict resolution."""
+        from src.services.file_workspace import WorkspaceError
+
+        if task_id in self._running_tasks or task_id in self._editing_tasks or task_id in self._workspace_tasks:
+            raise WorkspaceError("任务正在运行或调整配置，请稍后重试")
+        self._workspace_tasks.add(task_id)
+        self._running_tasks.add(task_id)
+        try:
+            yield
+        finally:
+            self._workspace_tasks.discard(task_id)
+            self._running_tasks.discard(task_id)
+
     def get_status(self, task_id: str) -> SyncTaskStatus:
         return self._statuses.get(task_id) or SyncTaskStatus(task_id=task_id)
 
@@ -415,6 +458,7 @@ class SyncTaskRunner:
             self._tasks[task.id] = asyncio.create_task(
                 self._run_task_in_account(task)
             )
+            self._tasks[task.id].add_done_callback(lambda job: self._reap_unstarted(task.id, job))
         finally:
             reset_cloud_root_scope(cloud_scope)
         return status
@@ -432,7 +476,11 @@ class SyncTaskRunner:
             status.state = "cancelled"
             status.last_error = "任务已取消"
             status.finished_at = time.time()
-        self._running_tasks.discard(task_id)
+        # A paused scheduler may still be awaiting a transfer. Never release on its behalf.
+        if task_id not in self._workspace_tasks and task_id not in self._executing_tasks and (
+            task is None or task.done()
+        ):
+            self._running_tasks.discard(task_id)
         if not preserve_pending_restart:
             self._pending_uploads.pop(task_id, None)
             self._pending_restarts.pop(task_id, None)
@@ -522,51 +570,50 @@ class SyncTaskRunner:
     ) -> SyncTaskStatus:
         if task.id in self._running_tasks:
             raise RuntimeError("任务运行中，请稍后再试")
-        self._running_tasks.add(task.id)
-        self._task_meta[task.id] = task
-        status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
-        self._reset_status(
-            task,
-            status,
-            message=message,
-            trigger_source="conflict_resolution",
-        )
-        await self._persist_run_started(task, status)
-        cloud_scope = activate_cloud_root_scope(task.cloud_folder_token)
-        try:
-            with runtime_scope(status.runtime):
-                begin_phase("processing")
-                await executor(status)
-            status.state = "failed" if status.failed_files > 0 else "success"
-            status.finished_at = time.time()
-            return status
-        except Exception as exc:
-            status.state = "failed"
-            status.last_error = describe_exception(exc)
-            status.finished_at = time.time()
-            self._record_task_failure_event(task, status, exc)
-            raise
-        finally:
-            if status.state == "running":
+        with self._execution(task.id):
+            self._task_meta[task.id] = task
+            status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
+            self._reset_status(
+                task,
+                status,
+                message=message,
+                trigger_source="conflict_resolution",
+            )
+            await self._persist_run_started(task, status)
+            cloud_scope = activate_cloud_root_scope(task.cloud_folder_token)
+            try:
+                with runtime_scope(status.runtime):
+                    begin_phase("processing")
+                    await executor(status)
                 status.state = "failed" if status.failed_files > 0 else "success"
                 status.finished_at = time.time()
-            self._record_event(
-                status,
-                SyncFileEvent(
-                    path=task.local_path,
-                    status=status.state,
-                    message=(
-                        f"完成: total={status.total_files} "
-                        f"ok={status.completed_files} "
-                        f"failed={status.failed_files} "
-                        f"skipped={status.skipped_files}"
+                return status
+            except Exception as exc:
+                status.state = "failed"
+                status.last_error = describe_exception(exc)
+                status.finished_at = time.time()
+                self._record_task_failure_event(task, status, exc)
+                raise
+            finally:
+                if status.state == "running":
+                    status.state = "failed" if status.failed_files > 0 else "success"
+                    status.finished_at = time.time()
+                self._record_event(
+                    status,
+                    SyncFileEvent(
+                        path=task.local_path,
+                        status=status.state,
+                        message=(
+                            f"完成: total={status.total_files} "
+                            f"ok={status.completed_files} "
+                            f"failed={status.failed_files} "
+                            f"skipped={status.skipped_files}"
+                        ),
                     ),
-                ),
-                task,
-            )
-            await self._finalize_run_status(task, status)
-            self._running_tasks.discard(task.id)
-            reset_cloud_root_scope(cloud_scope)
+                    task,
+                )
+                await self._finalize_run_status(task, status)
+                reset_cloud_root_scope(cloud_scope)
 
     async def run_scheduled_upload(self, task: SyncTaskItem) -> None:
         if self.desktop_standby is not None:
@@ -638,109 +685,107 @@ class SyncTaskRunner:
                     change_count=0,
                 )
             return
-        self._running_tasks.add(task.id)
-        self._task_meta[task.id] = task
-        status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
-        self._reset_status(
-            task,
-            status,
-            message="周期上传触发",
-            trigger_source="scheduled_upload",
-            runtime=observation,
-        )
-        await self._persist_run_started(task, status)
-        if self._check_state_service is not None and status.started_at is not None:
-            await self._check_state_service.mark_started(
-                task_id=task.id,
-                trigger_source="scheduled_upload",
-                started_at=status.started_at,
-            )
-        cloud_scope = activate_cloud_root_scope(task.cloud_folder_token)
-        try:
-            await self._run_additive_reconciliation_if_needed(task, status)
-            await self._run_upload_paths(task, status, ready_paths)
-            status.state = "failed" if status.failed_files > 0 else "success"
-            status.finished_at = time.time()
-        except asyncio.CancelledError:
-            status.state = "cancelled"
-            status.finished_at = time.time()
-            raise
-        except Exception as exc:
-            status.state = "failed"
-            status.last_error = describe_exception(exc)
-            status.finished_at = time.time()
-            self._record_task_failure_event(task, status, exc)
-        finally:
-            self._record_event(
-                status,
-                SyncFileEvent(
-                    path=task.local_path,
-                    status=status.state,
-                    message=(
-                        f"完成: total={status.total_files} "
-                        f"ok={status.completed_files} "
-                        f"failed={status.failed_files} "
-                        f"skipped={status.skipped_files}"
-                    ),
-                ),
+        with self._execution(task.id):
+            self._task_meta[task.id] = task
+            status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
+            self._reset_status(
                 task,
+                status,
+                message="周期上传触发",
+                trigger_source="scheduled_upload",
+                runtime=observation,
             )
-            await self._finalize_run_status(task, status)
-            self._running_tasks.discard(task.id)
-            reset_cloud_root_scope(cloud_scope)
+            await self._persist_run_started(task, status)
+            if self._check_state_service is not None and status.started_at is not None:
+                await self._check_state_service.mark_started(
+                    task_id=task.id,
+                    trigger_source="scheduled_upload",
+                    started_at=status.started_at,
+                )
+            cloud_scope = activate_cloud_root_scope(task.cloud_folder_token)
+            try:
+                await self._run_additive_reconciliation_if_needed(task, status)
+                await self._run_upload_paths(task, status, ready_paths)
+                status.state = "failed" if status.failed_files > 0 else "success"
+                status.finished_at = time.time()
+            except asyncio.CancelledError:
+                status.state = "cancelled"
+                status.finished_at = time.time()
+                raise
+            except Exception as exc:
+                status.state = "failed"
+                status.last_error = describe_exception(exc)
+                status.finished_at = time.time()
+                self._record_task_failure_event(task, status, exc)
+            finally:
+                self._record_event(
+                    status,
+                    SyncFileEvent(
+                        path=task.local_path,
+                        status=status.state,
+                        message=(
+                            f"完成: total={status.total_files} "
+                            f"ok={status.completed_files} "
+                            f"failed={status.failed_files} "
+                            f"skipped={status.skipped_files}"
+                        ),
+                    ),
+                    task,
+                )
+                await self._finalize_run_status(task, status)
+                reset_cloud_root_scope(cloud_scope)
 
     async def run_scheduled_download(self, task: SyncTaskItem) -> None:
         if task.id in self._running_tasks:
             return
-        self._running_tasks.add(task.id)
-        self._task_meta[task.id] = task
-        status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
-        self._reset_status(
-            task,
-            status,
-            message="定时下载触发",
-            trigger_source="scheduled_download",
-            defer_run_until_activity=True,
-        )
-        if self._check_state_service is not None and status.started_at is not None:
-            await self._check_state_service.mark_started(
-                task_id=task.id,
-                trigger_source="scheduled_download",
-                started_at=status.started_at,
-            )
-        cloud_scope = activate_cloud_root_scope(task.cloud_folder_token)
-        try:
-            await self._run_additive_reconciliation_if_needed(task, status)
-            await self._run_download(task, status)
-            status.state = "failed" if status.failed_files > 0 else "success"
-            status.finished_at = time.time()
-        except asyncio.CancelledError:
-            status.state = "cancelled"
-            status.finished_at = time.time()
-            raise
-        except Exception as exc:
-            status.state = "failed"
-            status.last_error = describe_exception(exc)
-            status.finished_at = time.time()
-            self._record_task_failure_event(task, status, exc)
-        finally:
-            self._record_event(
-                status,
-                SyncFileEvent(
-                    path=task.local_path,
-                    status=status.state,
-                    message=(
-                        f"完成: total={status.total_files} "
-                        f"ok={status.completed_files} "
-                        f"failed={status.failed_files} "
-                        f"skipped={status.skipped_files}"
-                    ),
-                ),
+        with self._execution(task.id):
+            self._task_meta[task.id] = task
+            status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
+            self._reset_status(
                 task,
+                status,
+                message="定时下载触发",
+                trigger_source="scheduled_download",
+                defer_run_until_activity=True,
             )
-            await self._finalize_run_status(task, status)
-            self._running_tasks.discard(task.id)
-            reset_cloud_root_scope(cloud_scope)
+            if self._check_state_service is not None and status.started_at is not None:
+                await self._check_state_service.mark_started(
+                    task_id=task.id,
+                    trigger_source="scheduled_download",
+                    started_at=status.started_at,
+                )
+            cloud_scope = activate_cloud_root_scope(task.cloud_folder_token)
+            try:
+                await self._run_additive_reconciliation_if_needed(task, status)
+                await self._run_download(task, status)
+                status.state = "failed" if status.failed_files > 0 else "success"
+                status.finished_at = time.time()
+            except asyncio.CancelledError:
+                status.state = "cancelled"
+                status.finished_at = time.time()
+                raise
+            except Exception as exc:
+                status.state = "failed"
+                status.last_error = describe_exception(exc)
+                status.finished_at = time.time()
+                self._record_task_failure_event(task, status, exc)
+            finally:
+                self._record_event(
+                    status,
+                    SyncFileEvent(
+                        path=task.local_path,
+                        status=status.state,
+                        message=(
+                            f"完成: total={status.total_files} "
+                            f"ok={status.completed_files} "
+                            f"failed={status.failed_files} "
+                            f"skipped={status.skipped_files}"
+                        ),
+                    ),
+                    task,
+                )
+                await self._finalize_run_status(task, status)
+                reset_cloud_root_scope(cloud_scope)
 
     def _reset_status(
         self,
@@ -801,6 +846,12 @@ class SyncTaskRunner:
         )
 
     async def run_task(self, task: SyncTaskItem) -> None:
+        if task.id in self._running_tasks and self._tasks.get(task.id) is not asyncio.current_task():
+            return
+        with self._execution(task.id):
+            await self._run_owned_task(task)
+
+    async def _run_owned_task(self, task: SyncTaskItem) -> None:
         self._task_meta[task.id] = task
         status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
         try:
@@ -845,11 +896,6 @@ class SyncTaskRunner:
                 task,
             )
             await self._finalize_run_status(task, status)
-            self._tasks.pop(task.id, None)
-            self._running_tasks.discard(task.id)
-            pending_restart = self._pending_restarts.pop(task.id, None)
-            if pending_restart and pending_restart.enabled:
-                self.start_task(pending_restart)
 
     async def _run_additive_reconciliation_if_needed(
         self, task: SyncTaskItem, status: SyncTaskStatus

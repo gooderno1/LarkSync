@@ -171,6 +171,12 @@ class SyncTaskService:
                 await session.commit()
         return [self._to_item(record) for record in visible]
 
+    async def local_roots_for_protection(self) -> tuple[Path, ...]:
+        """Private overlap check only. Include paused and disconnected accounts."""
+        async with self._session_maker() as session:
+            rows = await session.scalars(select(SyncTask.local_path).distinct())
+            return tuple(Path(value).expanduser() for value in rows if value)
+
     async def list_all_tasks(self) -> list[SyncTaskItem]:
         """供调度器使用；UI 和公开 API 只能调用 ``list_tasks``。"""
         stmt = (
