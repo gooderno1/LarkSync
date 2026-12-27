@@ -147,6 +147,9 @@ class SyncLink(Base):
     cloud_name: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
     review_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
     via_shortcut: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    pair_role: Mapped[str | None] = mapped_column(String, nullable=True)
+    pair_path: Mapped[str | None] = mapped_column(String, nullable=True)
+    origin_hash: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class SyncTombstone(Base):

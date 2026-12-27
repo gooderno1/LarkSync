@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Callable
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from src.services.sync_task_service import SyncTaskItem
 
 SyncDirection = Literal["upload", "download"]
+_project_target: ContextVar[Callable[[Path], bool] | None] = ContextVar("project_target", default=None)
 _resource_task: ContextVar[SyncTaskItem | None] = ContextVar("resource_task", default=None)
 
 
@@ -37,7 +38,19 @@ def allows_resource_upload(path: Path, task: SyncTaskItem | None = None) -> bool
     return _allows_resource(path, "upload", task)
 
 
+@contextmanager
+def projected_download_scope(authorize: Callable[[Path], bool]):
+    marker = _project_target.set(authorize)
+    try:
+        yield
+    finally:
+        _project_target.reset(marker)
+
+
 def allows_resource_download(path: Path, task: SyncTaskItem | None = None) -> bool:
+    check = _project_target.get()
+    if check is not None and task is None:
+        return check(path)
     return _allows_resource(path, "download", task)
 
 

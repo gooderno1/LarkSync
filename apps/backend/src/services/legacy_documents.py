@@ -137,9 +137,10 @@ class LegacyDocuments:
                 if v.is_relative_to(self.ws.root)
             }
             blocks = await self.docs.list_blocks(token)
-            text = await self.transcoder.to_markdown(
-                token, blocks, base_dir=projected.parent, link_map=mapped
-            )
+            with self.ws.project_resources(projected.parent, bound.path.parent):
+                text = await self.transcoder.to_markdown(
+                    token, blocks, base_dir=projected.parent, link_map=mapped
+                )
             if not text.strip():
                 raise WorkspaceError("在线文档转换为空，已保留当前文件和映射")
             FileWriter.write_markdown(projected, text, mtime or 1)

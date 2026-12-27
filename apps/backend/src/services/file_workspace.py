@@ -39,6 +39,7 @@ class FileRow(Selection):
     kind: str
     review_pending: bool = False
     via_shortcut: bool = False
+    pair_role: str | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,9 @@ class FileWorkspace:
                 link.cloud_name or "",
                 str(link.review_pending),
                 str(link.via_shortcut),
+                link.pair_role or "",
+                link.pair_path or "",
+                link.origin_hash or "",
             ]
         )
         return FileRow(
@@ -157,6 +161,7 @@ class FileWorkspace:
             kind=link.cloud_type,
             review_pending=link.review_pending,
             via_shortcut=link.via_shortcut,
+            pair_role=link.pair_role,
         )
 
     async def search(self, query: str, offset: int, limit: int, *, pending: bool = False) -> dict:
@@ -225,6 +230,35 @@ class FileWorkspace:
         if len(found) != 1:
             raise WorkspaceError("对象已改名、移动或不在任务目录内，未写入")
         return parent, found[0]
+
+    def project_resources(self, staged: Path, local: Path):
+        """Authorize a temporary conversion against its real destination before network I/O."""
+        from src.core.sync_path_policy import (
+            is_hidden_or_cache_relative_path,
+            is_temporary_local_name,
+        )
+        from src.services.sync_path_mode import (
+            allows_resource_download,
+            projected_download_scope,
+        )
+
+        def authorize(target: Path) -> bool:
+            if not target.is_relative_to(staged) or not target.resolve().is_relative_to(staged.resolve()):
+                return False
+            destination = local / target.relative_to(staged)
+            if not destination.is_relative_to(self.root):
+                return False
+            checked_path(self.root, destination.relative_to(self.root).as_posix())
+            if is_temporary_local_name(destination.name) or any(
+                name.casefold() in {".larksync_trash", "_larksync_md_mirror"}
+                for name in destination.relative_to(self.root).parts
+            ):
+                return False
+            if self.ignore_hidden and is_hidden_or_cache_relative_path(destination.relative_to(self.root)):
+                return False
+            return allows_resource_download(destination, self.task)
+
+        return projected_download_scope(authorize)
 
     def protected_storage(self, bound: BoundFile) -> Path:
         root = history_dir(self.task.id, bound.path)

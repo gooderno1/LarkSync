@@ -110,6 +110,14 @@ class SyncMarkdownUploadService:
         link = await self._link_service.get_by_local_path(str(path))
         if link and link.task_id != task.id:
             raise RuntimeError("此路径属于其他任务，未覆盖")
+        if link and link.protected_binding:
+            if link.pair_role == "retained" and signature(source_for(path))[0] != link.local_hash:
+                raise RuntimeError("保留原件存在本地修改，已保留双方内容，请核对协作关系")
+            status.skipped_files += 1
+            self._record_event(status, SyncFileEvent(
+                path=str(path), status="skipped", message="协作版本处于保护状态，跳过自动上传"
+            ), task)
+            return
         if link and link.review_pending:
             raise RuntimeError("旧文档尚未核对，请在任务详情的「文件与版本」中核对")
         if link and link.cloud_type not in {"doc","docx","file"}:
@@ -264,7 +272,7 @@ class SyncMarkdownUploadService:
 
         # Preserve the exact source before any lossy conversion or destructive mutation.
         await asyncio.to_thread(keep_version, task.id, path, source, file_hash)
-        if self._should_sync_md_cloud_mirror(task):
+        if not link.pair_role and self._should_sync_md_cloud_mirror(task):
             await self._sync_markdown_mirror_copy(
                 task=task, status=status, path=path,
                 file_uploader=file_uploader, drive_service=drive_service,

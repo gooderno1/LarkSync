@@ -305,6 +305,9 @@ class SyncDownloadOrchestrationService:
         force_paths: set[str] | None,
         allow_cloud_writes: bool,
     ) -> None:
+        if persisted and persisted.protected_binding:
+            status.skipped_files += 1
+            return
         if not path_supports_direction(task, candidate.target_path, "download"):
             return
         original_task = task

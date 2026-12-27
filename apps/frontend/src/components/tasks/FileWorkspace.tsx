@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { apiFetchForAccount } from "../../lib/api";
+import { CollaborationPanel } from "./CollaborationPanel";
 import { LegacyReview } from "./LegacyReview";
 import { FileHistory } from "./FileHistory";
 import { surfaceButton, type WorkspaceFile, type WorkspaceScope } from "./workspaceApi";
@@ -15,6 +16,7 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
   const [offset, setOffset] = useState(0);
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState("");
+  const [tool, setTool] = useState<"history" | "collaboration">("history");
   const [selected, setSelected] = useState<WorkspaceFile>();
   const [busy, setBusy] = useState(false);
   const dialog = useRef<HTMLDivElement>(null);
@@ -44,6 +46,18 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
     document.addEventListener("keydown", handle);
     return () => { document.removeEventListener("keydown", handle); previous?.focus(); };
   }, []);
+  const canCollaborate = selected && !selected.review_pending && !selected.via_shortcut && /\.md$/i.test(selected.path) &&
+    ((!selected.pair_role && selected.kind === "file") || ["source", "active", "creating", "undo_active"].includes(selected.pair_role || ""));
+  const refresh = async (outcome?: string) => {
+    const fresh = await list.refetch();
+    if (outcome) {
+      setSelected(undefined);
+      setResult(outcome);
+      setTool("history");
+      return;
+    }
+    setSelected(fresh.data?.items.find(row => row.path === selected?.path));
+  };
   const paginate = (value: number) => { setSelected(undefined); setOffset(value); };
   return createPortal(
     <div className="fixed inset-0 z-50 grid place-items-center bg-[#102033]/35 p-4 backdrop-blur-sm">
@@ -64,9 +78,9 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
               {list.error && <p role="alert">{list.error.message}</p>}
               {list.data?.items.length === 0 && <p className="p-2 text-xs text-[#52657a]">没有匹配的已同步文件</p>}
               {list.data?.items.map(row =>
-                <button type="button" className="block w-full rounded-lg border border-transparent p-2 text-left hover:bg-white aria-pressed:border-[#bfd3ee] aria-pressed:bg-white" key={row.binding} aria-pressed={selected?.binding === row.binding} disabled={busy} onClick={() => { setResult(""); setSelected(row); }}>
+                <button type="button" className="block w-full rounded-lg border border-transparent p-2 text-left hover:bg-white aria-pressed:border-[#bfd3ee] aria-pressed:bg-white" key={row.binding} aria-pressed={selected?.binding === row.binding} disabled={busy} onClick={() => { setResult(""); setTool("history"); setSelected(row); }}>
                   <span className="block break-all font-medium">{row.path}</span>
-                  <span className="text-xs text-[#52657a]">{row.kind === "file" ? "普通文件" : "在线文档"}{row.via_shortcut && " · 快捷方式只读"}{row.review_pending && <strong className="ml-2 text-amber-700">待核对</strong>}</span>
+                  <span className="text-xs text-[#52657a]">{row.kind === "file" ? "普通文件" : "在线文档"}{row.via_shortcut && " · 快捷方式只读"}{row.pair_role === "retained" && " · 保留原件"}{row.pair_role === "copy" && " · 独立协作稿"}{row.pair_role === "active" && " · 协作中"}{row.review_pending && <strong className="ml-2 text-amber-700">待核对</strong>}</span>
                 </button>)}
             </div>
             {(offset > 0 || list.data?.has_more) && <div className="flex justify-between">
@@ -77,8 +91,16 @@ export function FileWorkspace({ accountId, taskId, onClose }: Props) {
           <section className="min-w-0 overflow-y-auto px-5 py-4">
             {selected ? <div key={selected.binding}>
               <h3 className="mb-4 break-all font-semibold">{selected.path}</h3>
+              {canCollaborate && <nav aria-label="文件操作" className="mb-4 flex flex-wrap gap-2 border-b border-[#d7e4f5] pb-3">
+                <button type="button" className={surfaceButton + " aria-pressed:bg-[#e7f0ff] aria-pressed:text-[#2456d6]"} disabled={busy} aria-pressed={tool === "history"} onClick={() => setTool("history")}>版本历史</button>
+                <button type="button" className={surfaceButton + " aria-pressed:bg-[#e7f0ff] aria-pressed:text-[#2456d6]"} disabled={busy} aria-pressed={tool === "collaboration"} onClick={() => setTool("collaboration")}>飞书协作</button>
+              </nav>}
+              {tool === "collaboration" && canCollaborate ?
+                <CollaborationPanel file={selected} accountId={accountId} taskId={taskId} setBusy={setBusy} refresh={refresh} /> : <>
+              {selected.pair_role === "retained" && <p className="mb-3 text-xs">原件和旧分享链接已保留。请从原路径的「飞书协作」撤回切换。</p>}
               {selected.review_pending && <LegacyReview accountId={accountId} taskId={taskId} file={selected} setBusy={setBusy} onDone={message => { setSelected(undefined); setResult(message); void list.refetch(); }} />}
               <FileHistory accountId={accountId} taskId={taskId} file={selected} setBusy={setBusy} />
+              </>}
             </div> : <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
               {result && <p className="mb-4 select-text break-all rounded-lg bg-emerald-50 p-3 text-emerald-900" role="status">{result}</p>}
               <strong>选择一个已同步的文件</strong>

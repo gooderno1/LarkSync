@@ -33,7 +33,7 @@ class SchemaMigration:
     upgrade: MigrationFn
 
 
-CURRENT_SCHEMA_VERSION = 15
+CURRENT_SCHEMA_VERSION = 16
 
 
 def create_engine(database_url: Optional[str] = None) -> AsyncEngine:
@@ -942,6 +942,11 @@ async def _apply_schema_v15(conn) -> None:
     ))
 
 
+async def _apply_schema_v16(conn) -> None:
+    for name in ("pair_role", "pair_path", "origin_hash"):
+        await _ensure_column(conn, table="sync_links", column=name, column_type="TEXT", default_value=None)
+
+
 _SCHEMA_MIGRATIONS = [
     SchemaMigration(
         version=1,
@@ -1017,6 +1022,11 @@ _SCHEMA_MIGRATIONS = [
         version=15,
         description="保留原始云端名称并隔离尚未核对的历史在线文档映射",
         upgrade=_apply_schema_v15,
+    ),
+    SchemaMigration(
+        version=16,
+        description="保留独立协作副本的来源版本和可撤销同步关系",
+        upgrade=_apply_schema_v16,
     ),
 ]
 

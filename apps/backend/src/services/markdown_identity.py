@@ -38,7 +38,7 @@ def direction_allowed(task: SyncTaskItem, link: SyncLinkItem, direction: SyncDir
     original = natural_path(actual, link.cloud_type, link.cloud_name)
     from src.core.sync_path_policy import should_ignore_sync_path
 
-    if direction == "upload" and link.via_shortcut:
+    if link.protected_binding or (direction == "upload" and link.via_shortcut):
         return False
     if any(
         should_ignore_sync_path(

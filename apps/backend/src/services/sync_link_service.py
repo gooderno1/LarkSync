@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from loguru import logger
 from sqlalchemy import delete, select
@@ -35,6 +35,13 @@ class SyncLinkItem:
     cloud_name: str | None = None
     review_pending: bool = False
     via_shortcut: bool = False
+    pair_role: str | None = None
+    pair_path: str | None = None
+    origin_hash: str | None = None
+
+    @property
+    def protected_binding(self) -> bool:
+        return self.pair_role in {"retained", "undo_active", "undo_retained", "receiving", "creating"}
 
 
 async def stream_task_links(service: SyncLinkService, task_id: str) -> AsyncIterator[SyncLinkItem]:
@@ -95,6 +102,11 @@ class SyncLinkService:
                 account_id = self._account_id()
                 record = await session.get(SyncLink, (account_id, local_path))
                 if record:
+                    if record.pair_role and (
+                        record.cloud_token != cloud_token or record.cloud_type != cloud_type
+                        or record.task_id != task_id or self._to_item(record).protected_binding
+                    ):
+                        raise RuntimeError("协作关系已保护，拒绝改绑或写入保留版本")
                     if record.review_pending and (record.cloud_token != cloud_token or record.cloud_type != cloud_type):
                         raise RuntimeError("历史映射尚未核对，拒绝更换已绑定对象")
                     if cloud_name is not None or record.cloud_token != cloud_token:
@@ -158,6 +170,7 @@ class SyncLinkService:
                 if record:
                     cloud_name, review_pending = record.cloud_name, record.review_pending
                     via_shortcut = record.via_shortcut
+                    pair = record.pair_role, record.pair_path, record.origin_hash
                 await session.commit()
         except SQLAlchemyError:
             logger.exception("同步映射写入失败，未确认同步: {}", local_path)
@@ -181,7 +194,43 @@ class SyncLinkService:
             cloud_name=cloud_name,
             review_pending=bool(review_pending),
             via_shortcut=bool(via_shortcut),
+            pair_role=pair[0] if record else None,
+            pair_path=pair[1] if record else None,
+            origin_hash=pair[2] if record else None,
         )
+
+    async def commit_pair(
+        self,
+        expected: tuple[SyncLinkItem, SyncLinkItem | None],
+        changed: tuple[SyncLinkItem, SyncLinkItem],
+    ) -> None:
+        """Compare and exchange both endpoints together. Never carry old Docx block hashes across paths."""
+        maker = self._session_maker or get_session_maker()
+        account = self._account_id()
+        if (changed[0].local_path == changed[1].local_path
+                or changed[0].cloud_token == changed[1].cloud_token
+                or {v.cloud_type for v in changed} != {"docx", "file"}):
+            raise RuntimeError("文件关系不完整")
+        async with maker() as session:
+            async with session.begin():
+                # SQLite must reserve the writer before checking either endpoint.
+                from sqlalchemy import text
+                await session.execute(text("BEGIN IMMEDIATE"))
+                for previous, next_link in zip(expected, changed, strict=True):
+                    if next_link.account_id != account or next_link.task_id != expected[0].task_id:
+                        raise RuntimeError("任务或账号已变化")
+                    record = await session.get(SyncLink, (account, next_link.local_path))
+                    if (self._to_item(record) if record else None) != previous:
+                        raise RuntimeError("协作映射已变化，请重新核对")
+                    await session.execute(delete(SyncBlockState).where(
+                        SyncBlockState.account_id == account,
+                        SyncBlockState.local_path == next_link.local_path,
+                    ))
+                    if record is None:
+                        session.add(SyncLink(**asdict(next_link)))
+                    else:
+                        for field, value in asdict(next_link).items():
+                            setattr(record, field, value)
 
     async def get_by_local_path(self, local_path: str) -> SyncLinkItem | None:
         session_maker = self._session_maker or get_session_maker()
@@ -305,6 +354,9 @@ class SyncLinkService:
             cloud_name=record.cloud_name,
             review_pending=record.review_pending,
             via_shortcut=record.via_shortcut,
+            pair_role=record.pair_role,
+            pair_path=record.pair_path,
+            origin_hash=record.origin_hash,
         )
 
 

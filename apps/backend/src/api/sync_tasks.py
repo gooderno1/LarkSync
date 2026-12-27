@@ -30,7 +30,7 @@ from src.services.sync_task_diagnostics_service import (
     build_task_diagnostics_response,
     list_task_overviews,
 )
-from src.services.sync_link_service import SyncLinkService
+from src.services.sync_link_service import SyncLinkService, stream_task_links
 from src.services.sync_run_event_service import SyncRunEventService
 from src.services.sync_run_service import SyncRunItem, SyncRunService
 from src.services.sync_runner import SyncTaskRunner
@@ -208,12 +208,21 @@ async def create_task(payload: SyncTaskCreateRequest) -> SyncTaskResponse:
     return SyncTaskResponse.from_item(item)
 
 
+async def _require_no_pair(task_id: str, links: SyncLinkService) -> None:
+    async for link in stream_task_links(links, task_id):
+        if link.pair_role:
+            raise HTTPException(409,detail="请先在文件与版本中撤回协作切换、解除关联，再更换根目录或重置映射")
+
+
 @router.patch("/tasks/{task_id}", response_model=SyncTaskResponse, dependencies=[Depends(_task_edit)])
 async def update_task(task_id: str, payload: SyncTaskUpdateRequest) -> SyncTaskResponse:
     should_restart = _task_update_requires_restart(payload)
     current = await service.get_task(task_id)
     if not current:
         raise HTTPException(status_code=404, detail="Task not found")
+    if ((payload.local_path is not None and payload.local_path != current.local_path)
+            or (payload.cloud_folder_token is not None and payload.cloud_folder_token != current.cloud_folder_token)):
+        await _require_no_pair(task_id, SyncLinkService())
     config = ConfigManager.get().config
     _enforce_task_runtime(
         sync_mode=payload.sync_mode.value if payload.sync_mode else current.sync_mode,
@@ -282,6 +291,9 @@ async def reset_task_links(task_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Task not found")
     link_service = SyncLinkService()
     tombstone_service = SyncTombstoneService()
+    if task_id in runner._running_tasks:
+        raise HTTPException(409, detail="请等待同步操作完成再重置映射")
+    await _require_no_pair(task_id, link_service)
     count = await link_service.delete_by_task(task_id)
     await tombstone_service.delete_by_task(task_id)
     # 同时清除初始扫描标记，确保下次上传调度重新扫描

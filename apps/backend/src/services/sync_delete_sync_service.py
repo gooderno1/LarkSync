@@ -101,7 +101,7 @@ class SyncDeleteSyncService:
             logger.warning("忽略同步根目录删除事件: task_id={} path={}", task.id, local_path)
             return False
         link = await self._link_service.get_by_local_path(str(local_path))
-        if not link:
+        if not link or link.pair_role:
             return False
         if self._should_ignore_path(task, local_path) or not can_delete_path(
             task, local_path, "upload", is_directory=link.cloud_type == "folder",
@@ -163,6 +163,8 @@ class SyncDeleteSyncService:
         missing_folder_roots: list[str] = []
         sorted_links = sorted(links, key=lambda item: len(Path(item.local_path).parts))
         for link in sorted_links:
+            if link.pair_role:
+                continue
             local_path = Path(link.local_path)
             if self._should_ignore_path(task, local_path) or not can_delete_path(
                 task, local_path, "upload", is_directory=link.cloud_type == "folder",
@@ -231,6 +233,8 @@ class SyncDeleteSyncService:
             key=lambda item: len(Path(item.local_path).parts),
         )
         for link in sorted_links:
+            if link.pair_role:
+                continue
             if self._should_ignore_path(task, Path(link.local_path)):
                 continue
             if not can_delete_path(task, Path(link.local_path), "download", is_directory=link.cloud_type == "folder"):
@@ -348,11 +352,11 @@ class SyncDeleteSyncService:
                         continue
                     from src.services.markdown_identity import direction_allowed
                     direction = "upload" if tombstone.source == "local" else "download"
-                    blocked = binding.review_pending or not direction_allowed(task,binding,direction)
+                    blocked = binding.review_pending or bool(binding.pair_role) or not direction_allowed(task,binding,direction)
                     if tombstone.cloud_type == "folder":
                         async for child in stream_task_links(self._link_service,task.id):
                             if Path(child.local_path).is_relative_to(local_path) and (
-                                child.review_pending or not direction_allowed(task,child,direction)
+                                child.review_pending or bool(child.pair_role) or not direction_allowed(task,child,direction)
                             ):
                                 blocked = True
                                 break

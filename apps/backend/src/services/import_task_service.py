@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Awaitable
 from dataclasses import dataclass
 from urllib.parse import quote
 from typing import Any
@@ -36,6 +37,7 @@ class ImportTaskService:
         file_name: str | None = None,
         doc_type: str = "docx",
         mount_type: int = 1,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> ImportTaskCreateResult:
         extension = file_extension.strip().lstrip(".")
         if not extension:
@@ -61,6 +63,7 @@ class ImportTaskService:
             "POST",
             f"{self._base_url}/open-apis/drive/v1/import_tasks",
             json=payload,
+            **({"before_retry": before_retry} if before_retry else {}),
         )
         data = response.get("data")
         if not isinstance(data, dict) or not data.get("ticket"):

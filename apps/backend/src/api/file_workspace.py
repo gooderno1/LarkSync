@@ -10,6 +10,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import Field
 
 from src.api import sync_tasks as sync
+from src.services.collaboration import Action as CollaborationAction
+from src.services.collaboration import Collaboration, CollaborationReport
 from src.services.feishu_client import FeishuClient, cloud_root_scope
 from src.services.file_versions import (
     Comparison,
@@ -18,6 +20,7 @@ from src.services.file_versions import (
     VersionPage,
 )
 from src.services.file_workspace import FileWorkspace, Selection, WorkspaceError
+from src.services.import_task_service import ImportTaskService
 from src.services.legacy_documents import Decision, LegacyDocuments, Review
 from src.services.sync_link_service import stream_task_links
 from src.services.transfer_guard import LocalChangeError
@@ -166,5 +169,32 @@ async def review_document(task_id: str, req: LegacyRequest) -> Review:
                 sync.runner.queue_local_change(task_id, bound.path)
             return report
         finally:
+            for service in runtime.owned_services:
+                await service.close()
+
+
+class CollaborationRequest(Selection):
+    action: CollaborationAction | None = None
+    proof: Digest | None = None
+
+
+@router.post("/collaboration")
+async def collaborate(task_id: str, req: CollaborationRequest) -> CollaborationReport:
+    async with workspace(task_id, writing=req.action is not None, exclusive=True, recovery=True) as ws:
+        bound = await ws.resolve(req.path, req.binding)
+        runtime = sync.runner._resolve_download_runtime_services()
+        imports = ImportTaskService()
+        try:
+            service = Collaboration(
+                ws,
+                runtime.drive_service,
+                runtime.docx_service,
+                runtime.transcoder,
+                runtime.file_downloader,
+                imports,
+            )
+            return await service.inspect(bound, action=req.action, proof=req.proof)
+        finally:
+            await imports.close()
             for service in runtime.owned_services:
                 await service.close()

@@ -85,3 +85,74 @@ it("旧文档先核对差异，只提供同步方向允许的选择", async () =
   expect(calls.includes("copy")).toBe(true);
   expect(calls.includes("cloud")).toBe(false);
 });
+
+it("创建协作稿和切换原路径分别确认，使用刷新后的文件身份", async () => {
+  const calls: Record<string, unknown>[] = [];
+  let mode = 0;
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    const req = JSON.parse(String(options.body || "{}"));
+    let result: unknown;
+    if (url.endsWith("/collaboration")) {
+      calls.push(req);
+      if (req.action === "create") mode = 1;
+      if (req.action === "switch") mode = 2;
+      result = { state: ["new","independent","online"][mode], partner: "试验（副本）.md",
+        origin_hash: before, proof: String(mode).repeat(64), warnings: [], can_switch: mode===1, can_undo: mode===2 };
+    } else if (url.endsWith("/versions")) result = {remote:[],local:[],can_restore:false};
+    else result = {items:[{path:"试验.md",kind:mode===2?"docx":"file",binding:[binding,before,after][mode],pair_role:[null,"source","active"][mode]}]};
+    return new Response(JSON.stringify(result));
+  });
+  render(<QueryClientProvider client={new QueryClient()}><FileWorkspace accountId="account" taskId="task" onClose={vi.fn()} /><ConfirmDialogProvider /></QueryClientProvider>);
+  fireEvent.click(await screen.findByText("试验.md"));
+  expect(calls).toHaveLength(0);
+  fireEvent.click(await screen.findByRole("button",{name:"飞书协作"}));
+  fireEvent.click(await screen.findByRole("button",{name:"创建独立协作副本"}));
+  await screen.findByRole("alertdialog");
+  expect(calls.some(c=>c.action)).toBe(false);
+  fireEvent.click(screen.getByRole("button",{name:"确认创建"}));
+  fireEvent.click(await screen.findByRole("button",{name:"切换为在线文档同步"}));
+  await screen.findByRole("alertdialog");
+  expect(calls.some(c=>c.action==="switch")).toBe(false);
+  fireEvent.click(screen.getByRole("button",{name:"确认切换"}));
+  await screen.findByRole("button",{name:"撤回切换"});
+  expect(calls.filter(c=>c.action)).toEqual([
+    {path:"试验.md",binding,action:"create",proof:"0".repeat(64)},
+    {path:"试验.md",binding:before,action:"switch",proof:"1".repeat(64)},
+  ]);
+});
+
+it.each([
+  ["source", "解除关联", "确认解除", "detach"],
+  ["undo_active", "取消本次撤回", "确认取消撤回", "cancel"],
+  ["active", "找回本机保留原件", "确认找回", "recover"],
+])("协作恢复入口 %s 必须明确确认并刷新状态", async (role,title,confirmLabel,action) => {
+  const calls: string[] = [];
+  let done = false;
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    const req = JSON.parse(String(options.body || "{}"));
+    let result: unknown;
+    if (url.endsWith("/collaboration")) {
+      calls.push(req.action || "preview");
+      if (req.action) done = true;
+      result = { state: role === "source" ? "independent" : role === "undo_active" ? "undoing" : "online",
+        partner:"trial（副本）.md",origin_hash:before,proof:after,warnings:[],
+        can_detach:role==="source",can_recover:role==="active" && !done,can_undo:role==="active" && done };
+    } else if (url.endsWith("/versions")) result = {remote:[],local:[],can_restore:false};
+    else result = {items:[{path:"trial.md",binding,kind:role==="source"?"file":"docx",pair_role:role}]};
+    return new Response(JSON.stringify(result));
+  });
+  render(<QueryClientProvider client={new QueryClient()}><FileWorkspace accountId="account" taskId="task" onClose={vi.fn()} /><ConfirmDialogProvider /></QueryClientProvider>);
+  fireEvent.click(await screen.findByText("trial.md"));
+  fireEvent.click(await screen.findByRole("button",{name:"飞书协作"}));
+  fireEvent.click(await screen.findByRole("button",{name:title}));
+  await screen.findByRole("alertdialog");
+  expect(calls).toEqual(["preview"]);
+  fireEvent.click(screen.getByRole("button",{name:confirmLabel}));
+  if (action==="recover") {
+    await screen.findByRole("button",{name:"撤回切换"});
+    expect(calls).toEqual(["preview",action,"preview"]);
+  } else {
+    await screen.findByText(action==="cancel"?/已取消撤回/:/已解除关联/);
+    expect(calls).toEqual(["preview",action]);
+  }
+});

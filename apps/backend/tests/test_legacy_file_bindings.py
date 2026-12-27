@@ -105,7 +105,7 @@ async def test_v14_migration_protects_old_docx_and_preserves_identity_once(tmp_p
             conn.execute("ALTER TABLE sync_links DROP COLUMN " + field)
     await init_db(url)
     await init_db(url)
-    backups = list(tmp_path.glob("pre.db.pre-v15-*.bak"))
+    backups = list(tmp_path.glob("pre.db.pre-v16-*.bak"))
     assert len(backups) == 1
     with sqlite3.connect(backups[0]) as backup:
         assert backup.execute("PRAGMA quick_check").fetchone() == ("ok",)

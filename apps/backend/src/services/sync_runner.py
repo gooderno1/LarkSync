@@ -172,6 +172,7 @@ class SyncTaskRunner:
         self._upload_quiet_window_seconds = 2.0
         self._running_tasks: set[str] = set()
         self._workspace_tasks: set[str] = set()
+        self._recheck_deletes: set[str] = set()
         self._executing_tasks: set[str] = set()
         self._editing_tasks: set[str] = set()
         self._run_summary_write_lock = asyncio.Lock()
@@ -674,7 +675,7 @@ class SyncTaskRunner:
             for path in ready_paths:
                 pending.setdefault(str(path), time.time() - self._upload_quiet_window_seconds)
             return
-        if not ready_paths and not has_pending_tombstone:
+        if not ready_paths and not has_pending_tombstone and task.id not in self._recheck_deletes:
             if self._check_state_service is not None:
                 now = time.time()
                 await self._check_state_service.mark_finished(
@@ -705,6 +706,7 @@ class SyncTaskRunner:
             cloud_scope = activate_cloud_root_scope(task.cloud_folder_token)
             try:
                 await self._run_additive_reconciliation_if_needed(task, status)
+                self._recheck_deletes.discard(task.id)
                 await self._run_upload_paths(task, status, ready_paths)
                 status.state = "failed" if status.failed_files > 0 else "success"
                 status.finished_at = time.time()
@@ -2273,25 +2275,31 @@ class SyncTaskRunner:
         if self._should_ignore_path(task, path):
             return
         if event.event_type == "deleted":
-            marked = await self._enqueue_local_delete_tombstone(
-                task=task,
-                status=status,
-                local_path=path,
-                reason="监听到本地删除事件",
-            )
-            policy, _ = self._resolve_delete_policy(task)
-            if marked and policy == DeletePolicy.strict:
-                drive_service = self._drive_service or DriveService()
-                should_close = self._drive_service is None
-                try:
-                    await self._process_pending_deletes(
-                        task=task,
-                        status=status,
-                        drive_service=drive_service,
-                    )
-                finally:
-                    if should_close:
-                        await drive_service.close()
+            # Editors and ReplaceFile can transiently remove a path. A concurrent
+            # command owns the mapping. Reconcile actual absences on the next run.
+            if task.id in self._running_tasks or task.id in self._editing_tasks:
+                self._recheck_deletes.add(task.id)
+                return
+            with self.file_operation(task.id):
+                marked = await self._enqueue_local_delete_tombstone(
+                    task=task,
+                    status=status,
+                    local_path=path,
+                    reason="监听到本地删除事件",
+                )
+                policy, _ = self._resolve_delete_policy(task)
+                if marked and policy == DeletePolicy.strict:
+                    drive_service = self._drive_service or DriveService()
+                    should_close = self._drive_service is None
+                    try:
+                        await self._process_pending_deletes(
+                            task=task,
+                            status=status,
+                            drive_service=drive_service,
+                        )
+                    finally:
+                        if should_close:
+                            await drive_service.close()
             return
         if event.is_directory:
             return
