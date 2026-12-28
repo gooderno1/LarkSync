@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
@@ -13,7 +14,10 @@ from src.services.bitable_service import BitableService
 from src.services.docx_service import DocxService
 from src.services.drive_service import DriveNode, DriveService
 from src.services.binding_index import BindingIndex
-from src.services.review_flow import already_reviewed, reserve_for_review, review_binding
+from src.services.projection_guard import DownloadReferences, PartialProjection
+from src.services.review_flow import (
+    already_reviewed, count_review, has_review_decision, reserve_for_review, review_binding, review_order,
+)
 from src.services.download_manifest import DownloadManifest
 from src.services.export_task_service import ExportTaskService
 from src.services.file_downloader import FileDownloader
@@ -72,6 +76,15 @@ class DownloadRuntimeServices:
     bitable_service: BitableService
     link_service: SyncLinkService
     owned_services: list[Any]
+
+
+async def close_download_services(runtime: DownloadRuntimeServices) -> None:
+    """Close only instances created by this scope and try every closer on error."""
+    async with AsyncExitStack() as stack:
+        for service in runtime.owned_services:
+            close = getattr(service, "close", None)
+            if callable(close):
+                stack.push_async_callback(close)
 
 
 class SyncDownloadOrchestrationService:
@@ -174,6 +187,7 @@ class SyncDownloadOrchestrationService:
             known_bindings = BindingIndex(persisted_links)
             seen_tokens: set[str] = set()
             link_map: dict[str, Path] = {}
+            reachable: set[Path] = set()
 
             def choose(first: DownloadCandidate, second: DownloadCandidate) -> DownloadCandidate:
                 winners, _ = self._select_download_candidates([first, second], persisted_by_path)
@@ -246,6 +260,9 @@ class SyncDownloadOrchestrationService:
                             selected_cloud_tokens=selected_cloud_tokens,
                         )
                     manifest.consider(seq, item, included, choose)
+                    if included and (current := persisted_by_path.get(str(item.target_path))):
+                        if current.review_pending and current.cloud_token == item.effective_token:
+                            reachable.add(item.target_path)
                 await asyncio.sleep(0)
             # A rejected or ignored live path cannot be reintroduced as a stale
             # reference. Only absent, unambiguous legacy links can fill gaps.
@@ -253,6 +270,10 @@ class SyncDownloadOrchestrationService:
                 link_map, [link for link in persisted_links if link.cloud_token not in seen_tokens],
             )
             del known_bindings, seen_tokens
+            if allow_deletes and not (selected_paths or selected_cloud_tokens):
+                await self._note_unreachable_reviews(
+                    task, status, runtime.link_service, persisted_links, reachable
+                )
             if allow_deletes:
                 await self._enqueue_cloud_missing_deletes(
                     task=task,
@@ -289,7 +310,18 @@ class SyncDownloadOrchestrationService:
                 )
                 advance_item()
 
-            for candidate in manifest.candidates():
+            def work_items():
+                pending = []
+                for candidate in manifest.candidates():
+                    link = persisted_by_path.get(str(candidate.target_path))
+                    if status.trigger_source in {"scheduled_upload", "scheduled_download"} and link and link.review_pending:
+                        pending.append((link, candidate))
+                    else:
+                        yield candidate
+                for _, candidate in sorted(pending, key=lambda item: review_order(item[0])):
+                    yield candidate
+
+            for candidate in work_items():
                 observe_item(str(candidate.target_path))
                 await self._download_candidate(
                     task=task,
@@ -314,7 +346,43 @@ class SyncDownloadOrchestrationService:
         finally:
             if manifest is not None:
                 manifest.close()
-            await self._close_owned_services(runtime)
+            await close_download_services(runtime)
+
+    async def _note_unreachable_reviews(
+        self,
+        task: SyncTaskItem,
+        status: SyncTaskStatus,
+        links: SyncLinkService,
+        items: list[SyncLinkItem],
+        reachable: set[Path],
+    ) -> None:
+        """A surviving token on a different path cannot verify an old document."""
+        from src.services.markdown_identity import direction_allowed
+
+        for link in items:
+            if not link.review_pending:
+                continue
+            path = Path(link.local_path)
+            if (path in reachable or has_review_decision(path) or self._should_ignore_path(task, path)
+                    or not direction_allowed(task, link, "download")):
+                continue
+            reported = already_reviewed(path)
+            reserve_for_review(path)
+            # A negative observation is only a retry hint. The first valid live
+            # timestamp will bypass the delay if this direct path returns.
+            repeated = link.review_result == "identity_review" and link.review_seen_mtime == -1
+            if not repeated and hasattr(links, "record_review_attempt"):
+                await links.record_review_attempt(link, "identity_review", -1)
+            if not reported:
+                status.total_files += 1
+                if repeated:
+                    status.review_files += 1
+                    status.protected_files += 1
+                else:
+                    self._record_event(status, SyncFileEvent(
+                        path=str(path), status="identity_review",
+                        message="云端清单中无法确认旧路径，保留文件和映射，未联动删除",
+                    ), task)
 
     async def _download_candidate(
         self,
@@ -409,22 +477,24 @@ class SyncDownloadOrchestrationService:
                     runtime.docx_service, runtime.transcoder, references=link_map,
                     expected_member=(candidate.node.name, candidate.node.modified_time),
                 )
-                if event.status == "reviewed":
-                    status.skipped_files += 1
+                count_review(status, event)
                 self._record_event(status, event, original_task)
                 return
             baseline = persisted.local_hash if persisted else None
             before = fingerprint(target_path)
             explicit = forced and status.trigger_source == "conflict_resolution"
+            live_revision = None
+            expected_revision = parse_revision(persisted.cloud_revision) if persisted else None
             if persisted and before and baseline and not explicit and (
                 check_server or (effective_type in {"doc","docx"} and parse_revision(persisted.cloud_revision))
             ):
                 same=False
-                expected_revision=parse_revision(persisted.cloud_revision)
                 if effective_type in {"doc","docx"} and expected_revision:
                     live_revision=await read_revision(runtime.docx_service,effective_token)
                     if not live_revision:
                         raise LocalChangeError("无法确认云文档修订号，保留原文")
+                    if live_revision < expected_revision:
+                        raise PartialProjection("云文档修订号早于已核对版本")
                     same=live_revision==expected_revision
                 elif effective_type=="file" and hasattr(runtime.file_downloader,"matches_file"):
                     same=await runtime.file_downloader.matches_file(
@@ -442,9 +512,12 @@ class SyncDownloadOrchestrationService:
                     self._record_event(status,SyncFileEvent(path=str(target_path),status="skipped",
                                         message="云端版本已确认，保留本地原文"),None)
                     return
-            if before and baseline and before != baseline and not explicit:
+            publishing = bool(persisted and persisted.publication_pending)
+            if publishing and not before:
+                raise PartialProjection("待发布的本地文件当前不可用")
+            if before and baseline and (before != baseline or publishing) and not explicit:
                 cloud_base = persisted.cloud_mtime if persisted.cloud_mtime is not None else persisted.updated_at
-                if mtime > cloud_base or task.sync_mode == "download_only" or forced:
+                if mtime > cloud_base or task.sync_mode == "download_only" or forced or publishing:
                     await self._add_conflict(
                         local_path=str(target_path), cloud_token=effective_token, local_hash=before,
                         db_hash=baseline, cloud_version=int(mtime * 1000), db_version=int(cloud_base * 1000),
@@ -467,6 +540,8 @@ class SyncDownloadOrchestrationService:
                         runtime=runtime,
                         link_map=link_map,
                         allow_cloud_writes=allow_cloud_writes,
+                        expected_revision=expected_revision,
+                        observed_revision=live_revision,
                     )
                 return
             if effective_type in self._export_extension_map:
@@ -497,6 +572,11 @@ class SyncDownloadOrchestrationService:
                 ),
                 None,
             )
+        except PartialProjection as exc:
+            self._record_event(status, SyncFileEvent(
+                path=str(target_path), status="identity_review",
+                message=f"云文档未通过完整性核对，已保留原件和映射。{exc}",
+            ), original_task)
         except Exception as exc:
             error_message = describe_exception(exc)
             status.failed_files += 1
@@ -532,6 +612,8 @@ class SyncDownloadOrchestrationService:
         runtime: DownloadRuntimeServices,
         link_map: dict[str, Path],
         allow_cloud_writes: bool,
+        expected_revision: int | None = None,
+        observed_revision: int | None = None,
     ) -> None:
         node = candidate.node
         effective_token = candidate.effective_token
@@ -539,15 +621,21 @@ class SyncDownloadOrchestrationService:
         target_path = candidate.target_path
         mtime = candidate.mtime
         revision = await read_revision(runtime.docx_service, effective_token)
+        if expected_revision and (type(revision) is not int or revision < expected_revision):
+            raise PartialProjection("云文档修订号缺失或早于已核对版本")
+        if observed_revision is not None and revision != observed_revision:
+            raise PartialProjection("核对与读取之间云文档版本发生变化")
         markdown = await self._download_docx(
             effective_token,
             docx_service=runtime.docx_service,
             transcoder=runtime.transcoder,
             base_dir=target_dir,
-            link_map=link_map,
+            link_map=DownloadReferences(task, runtime.link_service, runtime.drive_service, link_map),
         )
+        if not markdown.strip():
+            raise PartialProjection("下载结果缺少正文")
         if revision and revision != await read_revision(runtime.docx_service, effective_token):
-            raise RuntimeError("读取期间云文档版本变化，请重新下载")
+            raise PartialProjection("读取期间云文档版本变化，请重新下载")
         self._silence_path(task.id, target_path)
         with stage_download(target_path) as stage:
             self._silence_path(task.id, stage)
@@ -688,12 +776,5 @@ class SyncDownloadOrchestrationService:
             None,
         )
 
-    @staticmethod
-    async def _close_owned_services(runtime: DownloadRuntimeServices) -> None:
-        for service in runtime.owned_services:
-            close = getattr(service, "close", None)
-            if close:
-                await close()
 
-
-__all__ = ["DownloadRuntimeServices", "SyncDownloadOrchestrationService"]
+__all__ = ["DownloadRuntimeServices", "SyncDownloadOrchestrationService", "close_download_services"]

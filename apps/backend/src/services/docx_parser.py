@@ -1,8 +1,40 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Callable
 from urllib.parse import unquote
+
+def markdown_href(url: str) -> str:
+    # Keep existing percent escapes and URI delimiters. Encode only characters
+    # that can terminate a Markdown destination, a table cell or a line.
+    return re.sub(r"[\x00-\x20\x7f()<>\\|]", lambda match: f"%{ord(match[0]):02X}", url)
+
+
+def decode_link(raw: str) -> str:
+    # A fully escaped URL is one layer of transport encoding. Decoding
+    # individual components of an ordinary URL could turn %23 into a fragment.
+    if re.match(r"(?i)^https?%3a%2f%2f", raw):
+        return unquote(raw, errors="strict")
+    return raw
+
+
+_DIRECT_LINK = re.compile(
+    r"https://(?:[a-zA-Z0-9-]+\.)*(?:feishu\.cn|larksuite\.com)/"
+    r"(file|docx|doc|sheets|base|slides|mindnotes)/([A-Za-z0-9_-]+)(#page=[1-9][0-9]*)?"
+)
+
+
+def direct_link(url: str) -> tuple[str, str, str] | None:
+    """Keep all other addresses verbatim, including queries, anchors and redirects."""
+    match = _DIRECT_LINK.fullmatch(url)
+    if not match:
+        return None
+    kind, token, fragment = match.groups()
+    if fragment and kind != "file":
+        return None
+    return kind, token, fragment or ""
+
 
 BLOCK_TYPE_PAGE = 1
 BLOCK_TYPE_TEXT = 2
@@ -84,6 +116,8 @@ class DocxParser:
         link_rewriter: Callable[[str], str] | None = None,
     ) -> None:
         self._blocks = blocks
+        self.rendered: set[str] = set()
+        self.rendered_links: list[tuple[str, str]] = []
         self._link_rewriter = link_rewriter
         self._block_map = {
             block_id: block
@@ -209,6 +243,14 @@ class DocxParser:
                 return nested
         return None
 
+    def render_link(self, text: str, target: str, *, image: bool = False) -> str:
+        label = text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+        destination = markdown_href(target)
+        self.rendered_links.append(("image" if image else "link_open", destination))
+        # Entity-like query parameters must not be interpreted as HTML text.
+        literal = re.sub(r"&(?=(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);)", "&amp;", destination)
+        return f"{'!' if image else ''}[{label}]({literal})"
+
     def _format_text_run(self, text_run: dict) -> str:
         content = text_run.get("content") or ""
         if not content:
@@ -217,10 +259,10 @@ class DocxParser:
         text = self._apply_text_style(content, style)
         link = style.get("link") or {}
         if link.get("url"):
-            url = unquote(link.get("url"))
+            url = decode_link(link.get("url"))
             if self._link_rewriter:
                 url = self._link_rewriter(url)
-            text = f"[{text}]({url})"
+            text = self.render_link(text, url)
         return text
 
     def _format_element(self, element: dict) -> str:
@@ -232,11 +274,11 @@ class DocxParser:
             title = mention_doc.get("title") or mention_doc.get("token") or "文档"
             style = mention_doc.get("text_element_style") or {}
             text = self._apply_text_style(title, style)
-            url = mention_doc.get("url")
+            url = decode_link(mention_doc.get("url") or "")
             if url:
                 if self._link_rewriter:
                     url = self._link_rewriter(url)
-                return f"[{text}]({url})"
+                return self.render_link(text, url)
             return text
         mention_user = element.get("mention_user")
         if mention_user:

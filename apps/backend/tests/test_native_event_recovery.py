@@ -18,6 +18,7 @@ from src.core.file_watch import (
 )
 from src.core.standby import EventJournal
 from src.services.desktop_standby import DesktopStandby
+from src.services.drive_service import DriveFile
 from src.services.sync_link_service import SyncLinkItem
 from src.services.sync_runner import SyncTaskRunner, SyncTaskStatus
 
@@ -51,7 +52,11 @@ def runner_for(task, path: Path):
     runner._persist_run_started = AsyncMock()
     runner._finalize_run_status = AsyncMock()
     runner._record_event = lambda *args: None
-    runner._run_upload_paths = AsyncMock()
+    runner._run_upload_paths = AsyncMock(wraps=runner._run_upload_paths)
+    runner._prefill_links_from_cloud = AsyncMock()
+    runner._enqueue_missing_local_deletes = AsyncMock()
+    runner._upload_path = AsyncMock()
+    runner._upload_orchestration_service._process_pending_deletes = AsyncMock()
     runner._enqueue_local_delete_tombstone = AsyncMock(return_value=False)
     return runner
 
@@ -86,6 +91,7 @@ async def test_replace_survives_journal_even_if_only_delete_was_observed(tmp_pat
         await runner.run_scheduled_upload(task)
         await controller.drain()
         assert runner._run_upload_paths.await_args.args[2] == [path]
+        runner._upload_path.assert_awaited_once()
         assert not journal.batch(0)
     finally:
         journal.close()
@@ -154,9 +160,13 @@ async def test_replacement_during_remote_membership_check_blocks_delete(tmp_path
     service = SimpleNamespace(list_pending=AsyncMock(return_value=[marker]), mark_status=AsyncMock())
     runner._delete_sync_service._tombstone_service = service
 
+    runner._link_service.links[str(path)].cloud_mtime = 100
+    reader = SimpleNamespace(matches_file=AsyncMock(return_value=True))
+    runner._delete_sync_service._downloader = reader
     async def restore(*args, **kwargs):
         assert kwargs.get("links") is runner._link_service
         path.write_bytes(b"new")
+        return "root", DriveFile(token="file1",type="file",name=path.name,modified_time="100")
 
     monkeypatch.setattr("src.services.file_workspace.confirmed_member", restore)
     drive = FakeDriveService([])

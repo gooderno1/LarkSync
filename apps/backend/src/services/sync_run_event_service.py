@@ -355,7 +355,7 @@ class SyncRunEventService:
         self,
         records: Sequence[SyncEventRecord],
     ) -> SyncRunEventAppendResult:
-        rows = [self._row_from_record(record) for record in records if self._is_record_valid(record)]
+        rows = [self.row_from_record(record) for record in records if self._is_record_valid(record)]
         attempted = len(rows)
         if not rows:
             return SyncRunEventAppendResult(inserted=0, attempted=0, succeeded=True)
@@ -482,7 +482,7 @@ class SyncRunEventService:
         return bool(record.task_id and record.status and record.path)
 
     @classmethod
-    def _row_from_record(cls, record: SyncEventRecord) -> dict[str, object]:
+    def row_from_record(cls, record: SyncEventRecord) -> dict[str, object]:
         now = time.time()
         return {
             "id": cls.build_event_id(record),

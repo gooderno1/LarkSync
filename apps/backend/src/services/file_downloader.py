@@ -11,6 +11,11 @@ from src.services.path_sanitizer import sanitize_filename
 from src.services.account_runtime import current_open_base_url
 
 
+# Zero is an unobserved server timestamp, never the workstation clock. Only a
+# publication verified by reading back its bytes carries this provenance.
+PUBLISHED_FILE = "published-file:"
+
+
 class FileDownloader:
     def __init__(
         self,
@@ -55,8 +60,18 @@ class FileDownloader:
 
     async def matches_file(
         self, file_token: str, *, expected_hash: str, expected_size: int | None,
+        expected_version: str | None = None,
     ) -> bool:
         """Verify binary content without writing files or buffering the response."""
+        async def head_matches() -> bool:
+            from src.services.file_versions import remote_history
+
+            page = await remote_history(self._client, self._base_url, file_token)
+            return bool(page.remote and not page.remote[0].deleted
+                        and page.remote[0].version == expected_version)
+
+        if expected_version and not await head_matches():
+            return False
         url = f"{self._base_url}/open-apis/drive/v1/files/{file_token}/download"
         async with self._client.stream("GET", url) as response:
             if response.status_code != 200:
@@ -68,7 +83,9 @@ class FileDownloader:
                 if expected_size is not None and size > expected_size:
                     return False
                 hasher.update(chunk)
-            return (expected_size is None or size == expected_size) and hasher.hexdigest() == expected_hash
+            if (expected_size is not None and size != expected_size) or hasher.hexdigest() != expected_hash:
+                return False
+        return not expected_version or await head_matches()
 
     async def _download_to_path(
         self,

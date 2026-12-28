@@ -117,7 +117,8 @@ async def test_unfinished_move_and_delete_replay_keep_their_account(tmp_path):
     key = (task.account_id, task.id, task.local_path)
     app = SimpleNamespace(state=SimpleNamespace(
         sync_runner=SimpleNamespace(_watchers={}, _task_meta={task.id: task}, _running_tasks=set(),
-                                    _pending_uploads={}, _handle_local_event_in_account=AsyncMock()),
+                                    _pending_uploads={}, _recheck_deletes=set(),
+                                    _handle_local_event_in_account=AsyncMock()),
         sync_scheduler=SimpleNamespace(busy_slots=set()),
     ))
     journal = EventJournal(tmp_path)
@@ -144,6 +145,10 @@ async def test_unfinished_move_and_delete_replay_keep_their_account(tmp_path):
         await recovered.drain()
         assert len(journal.batch(0)) == 3
         app.state.sync_scheduler.busy_slots.clear()
+        runner._recheck_deletes.add(task.id)
+        await recovered.drain()
+        assert len(journal.batch(0)) == 3
+        runner._recheck_deletes.clear()
         await recovered.drain()
         assert journal.batch(0) == []
     finally:

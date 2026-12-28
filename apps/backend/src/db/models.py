@@ -120,6 +120,10 @@ class SyncMapping(Base):
 
 class SyncLink(Base):
     __tablename__ = "sync_links"
+    __table_args__ = (
+        Index("idx_review_queue", "account_id", "task_id", "review_pending", "local_path"),
+        Index("idx_sync_object_bindings", "account_id", "task_id", "cloud_token", "cloud_type"),
+    )
 
     account_id: Mapped[str] = mapped_column(
         String, primary_key=True, default=scoped_account_id, server_default=LEGACY_ACCOUNT_ID, index=True
@@ -146,6 +150,9 @@ class SyncLink(Base):
     )
     cloud_name: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
     review_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    review_checked_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    review_seen_mtime: Mapped[float | None] = mapped_column(Float, nullable=True)
+    review_result: Mapped[str | None] = mapped_column(String, nullable=True)
     via_shortcut: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
     pair_role: Mapped[str | None] = mapped_column(String, nullable=True)
     pair_path: Mapped[str | None] = mapped_column(String, nullable=True)

@@ -38,11 +38,16 @@ class FileUploader:
         session_maker: async_sessionmaker[AsyncSession] | None = None,
         before_commit: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        self._owns_client = client is None
         self._client = client or FeishuClient()
         self._base_url = (base_url or current_open_base_url()).rstrip("/")
         self._simple_upload_limit = simple_upload_limit
         self._session_maker = session_maker
         self._before_commit = before_commit
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._client.close()
 
     async def publish_snapshot(
         self, file_path: Path, parent_node: str, *, existing_token: str | None = None,

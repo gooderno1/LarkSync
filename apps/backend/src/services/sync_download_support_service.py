@@ -3,9 +3,10 @@ from __future__ import annotations
 from src.services.sync_runtime import runtime_operation, runtime_wait
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Callable
 
 from loguru import logger
 
@@ -284,12 +285,24 @@ class SyncDownloadSupportService:
         with runtime_operation("reading_document"):
             blocks = await docx_service.list_blocks(document_id)
         with runtime_operation("converting_document"):
-            return await transcoder.to_markdown(
-                document_id,
-                blocks,
-                base_dir=base_dir,
-                link_map=link_map,
-            )
+            from src.services.file_workspace import WorkspaceError
+            from src.services.projection_guard import DownloadReferences, PartialProjection, assess_projection
+
+            try:
+                warning = assess_projection(blocks)
+            except WorkspaceError as exc:
+                raise PartialProjection(str(exc)) from exc
+            if warning:
+                raise PartialProjection(warning)
+            references = (link_map.verified(blocks, transcoder)
+                          if isinstance(link_map, DownloadReferences) else nullcontext())
+            async with references:
+                return await transcoder.to_markdown(
+                    document_id,
+                    blocks,
+                    base_dir=base_dir,
+                    link_map=link_map,
+                )
 
     async def download_exported_file(
         self,

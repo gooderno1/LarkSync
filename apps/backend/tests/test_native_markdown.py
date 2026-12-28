@@ -96,7 +96,8 @@ async def test_new_local_md_is_always_binary_round_trip(tmp_path, mode, original
 
 
 @pytest.mark.asyncio
-async def test_native_mode_keeps_verified_docx_binding(tmp_path, monkeypatch):
+@pytest.mark.parametrize("raced", [False, True])
+async def test_native_mode_keeps_verified_docx_binding(tmp_path, monkeypatch, raced):
     monkeypatch.setenv("LARKSYNC_DATA_DIR", str(tmp_path / "private"))
     path = tmp_path / "note.md"
     path.write_bytes(b"new")
@@ -123,11 +124,19 @@ async def test_native_mode_keeps_verified_docx_binding(tmp_path, monkeypatch):
         active_write().advance({"data": {"document_revision_id": 3}})
 
     doc = SimpleNamespace(
-        read_revision=AsyncMock(side_effect=[2, 3]), replace_document_content=AsyncMock(side_effect=replace)
+        read_revision=AsyncMock(side_effect=[2, 3] if raced else [2, 2, 3]),
+        replace_document_content=AsyncMock(side_effect=replace),
     )
     uploader = SimpleNamespace(publish_snapshot=AsyncMock())
     status = SyncTaskStatus("sync")
+    if raced:
+        with pytest.raises(RuntimeError, match="云文档版本不同"):
+            await runner._upload_path(task, status, path, doc, uploader, FakeMirrorDriveService(), None)
+        doc.replace_document_content.assert_not_awaited()
+        assert links.links[str(path)].cloud_revision.endswith("|r=2")
+        return
     await runner._upload_path(task, status, path, doc, uploader, FakeMirrorDriveService(), None)
+    assert doc.read_revision.await_count == 3
     doc.replace_document_content.assert_awaited_once_with(
         "doc", "new", base_path=tmp_path.as_posix(), update_mode="full"
     )

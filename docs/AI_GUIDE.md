@@ -1,6 +1,6 @@
 # 通过 Codex / WorkBuddy 使用 LarkSync
 
-适用版本：v1.0.0 及后续版本。正式安装包包含 AI 任务管理接口和原生 CLI，通用技能包随版本一同发布。当前版本：v1.3.0。更新时间：2026-12-28。
+适用版本：v1.0.0 及后续版本。正式安装包包含 AI 任务管理接口和原生 CLI，通用技能包随版本一同发布。当前版本：v1.3.1。更新时间：2026-12-28。
 
 ## 从一个 Git 链接开始
 
@@ -18,7 +18,7 @@ AI 需要能访问仓库、执行本地命令，且应用在同一台机器运�
 
 ## 1. 安装应用
 
-- [V1.3.0 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.3.0)：Windows 选择 EXE；macOS 根据 Apple Silicon（arm64）/ Intel（x86_64）选择 DMG；技能使用 `LarkSync-Agent-Skill-1.3.0.zip`。
+- [V1.3.1 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.3.1)：Windows 选择 EXE；macOS 根据 Apple Silicon（arm64）/ Intel（x86_64）选择 DMG；技能使用 `LarkSync-Agent-Skill-1.3.1.zip`。
 - 读取具体 Release 的说明与 SHA256，不能只根据文件名假设兼容性。使用本指南命令需要 v1.0.0 或更新版本；从 v0.10.x 升级的用户先安装新版应用，再配置技能。
 - 启动应用后，默认 API 地址为 `http://localhost:18765`。CLI 不会自动启动另一个后端。
 - 只有源码开发才需要 Python / Node.js 依赖，步骤见 [使用教程](USAGE.md)。安装版附带 `LarkSyncCLI`，无需另装 Python。
@@ -67,7 +67,7 @@ python scripts/larksync_cli.py check
 3. `--account-id ID auth-verify` 检查 Drive 读取；`drive-list` 分页确认云目录。验证读取不代表已验证写权限。
 4. `task-plan --spec-file task.json` 生成无写入预览，返回缺少的信息、默认值和影响范围。
 5. AI 概述具体配置，并在用户授权范围内执行 `task-create`。启用任务保存后可能立即开始同步。
-6. `task-wait` 等待结果。只在 `sync_complete: true` 时报告同步完成；未完成时保留任务 ID / run_id 并说明状态。`needs_review` 表示已结束且仍有待核对项。说明 `review_files` 总数和其中 `protected_files` 数量，不要盲目重试或强制覆盖。
+6. `task-wait` 等待结果。只在 `sync_complete: true` 时报告同步完成；未完成时保留任务 ID / run_id 并说明状态。`needs_review` 表示已结束且仍有待核对项。说明 `review_files` 总数和其中 `protected_files` 数量，不要盲目重试或强制覆盖。待核对数包含留待后续批次的文件。查看「任务详情 → 文件与版本」可区分等待、差异、位置和读取失败。多路径按组列出，不要逐条删除或改绑。
 
 例如：
 

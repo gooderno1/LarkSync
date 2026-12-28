@@ -130,3 +130,16 @@ describe("ConflictResolutionPage smoke", () => {
     expect(html).not.toContain("确认忽略");
   });
 });
+
+it.each([
+  ["pending_review_reclassified", "已转入历史核对"],
+  ["shared_binding_reclassified", "已转入多路径核对"],
+  ["review_completed", "已完成核对"],
+  ["review_read_restored", "读取已恢复，内容仍待核对"],
+])("独立展示核对依据，不把核对当成同步成功 %s", (verification,label) => {
+  mockProblem = {...problem,state:"resolved",resolved_at:20,resolution_verification:verification,available_actions:[]};
+  const html=renderToStaticMarkup(<ConflictResolutionPage layoutMode="standard" />);
+  expect(html).toContain(label);
+  expect(html).not.toContain("自动确认恢复");
+  if (verification.endsWith("_reclassified")) expect(html).not.toContain("上传失败 · a.md");
+});

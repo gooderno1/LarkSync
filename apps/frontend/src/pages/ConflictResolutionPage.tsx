@@ -32,11 +32,27 @@ type StateScope = "unresolved" | "resolved" | "ignored";
 type DetailTab = "diagnosis" | "evidence" | "history";
 type ProblemTimeRange = "24h" | "7d" | "30d" | "all";
 
+function correction(problem: ProblemItem) {
+  if (problem.state !== "resolved") return;
+  if (problem.resolution_verification === "pending_review_reclassified") {
+    return { title: "已转入历史核对", text: "旧版本把待核对记录归入了同步失败。请在任务详情的「文件与版本」查看核对进度。" };
+  }
+  if (problem.resolution_verification === "shared_binding_reclassified") {
+    return { title: "已转入多路径核对", text: "同一飞书对象已绑定多个路径。保留所有映射，可在「文件与版本」按组查看。" };
+  }
+}
+
+function problemTitle(problem: ProblemItem) {
+  const change = correction(problem);
+  return change ? change.title + " · " + (problem.object_path || "历史记录") : problem.title;
+}
+
 const CATEGORY_OPTIONS = [
   "auth_permission",
   "upload",
   "download",
   "conversion",
+  "review",
   "deletion",
   "conflict",
   "task_config",
@@ -89,7 +105,7 @@ function ProblemQueueItem({
           "mt-1 h-2.5 w-2.5 shrink-0 rounded-full",
           problem.severity === "critical" || problem.severity === "high" ? "bg-[#e11d48]" : problem.severity === "medium" ? "bg-[#f59e0b]" : "bg-[#3370ff]",
         )} />
-        <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[#102033]" title={problem.title}>{problem.title}</span>
+        <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[#102033]" title={problemTitle(problem)}>{problemTitle(problem)}</span>
         <span className="shrink-0 text-xs text-[#52657a]">{formatTimestamp(problem.last_seen_at)}</span>
       </div>
       <div className="mt-2 flex items-center gap-2 pl-[18px] text-xs text-[#52657a]">
@@ -99,7 +115,7 @@ function ProblemQueueItem({
         <span>·</span>
         <span className="truncate">{problem.task_id || "系统"}</span>
         <span>·</span>
-        <span>{problemCategoryLabel(problem.category)}</span>
+        <span>{correction(problem) ? "历史核对" : problemCategoryLabel(problem.category)}</span>
         <span>·</span>
         <span>重复 {problem.occurrence_count} 次</span>
       </div>
@@ -121,19 +137,23 @@ function Diagnosis({
     <div className="space-y-4">
       <section>
         <h3 className="text-sm font-semibold text-[#102033]">问题摘要</h3>
-        <p className="mt-2 text-sm leading-6 text-[#52657a]">{problem.summary}</p>
+        <p className="mt-2 text-sm leading-6 text-[#52657a]">{correction(problem)?.text || problem.summary}</p>
       </section>
       <section className="rounded-lg border border-[#d7e4f5] bg-[#f6faff] p-4">
         <h3 className="text-sm font-semibold text-[#102033]">当前判断</h3>
-        <p className="mt-2 text-sm leading-6 text-[#52657a]">
+        {correction(problem) ? (
+          <p className="mt-2 text-sm leading-6 text-[#52657a]">已撤销旧版错误告警。原始证据保留，此次归类没有执行上传或下载。</p>
+        ) : <><p className="mt-2 text-sm leading-6 text-[#52657a]">
           后端分类为“{problemCategoryLabel(problem.category)}”，严重级别为 {problem.severity}。该结论由 {problem.classifier_version} 产生，前端不根据错误文本重新分类。
         </p>
         <p className="mt-2 text-xs text-[#52657a]">
           处理方式：{problem.actionability === "manual_required" ? "需要人工处理" : problem.actionability === "auto_recovering" ? "系统自动恢复并等待同对象成功验证" : "仅提供诊断证据"}。
-        </p>
+        </p></>}
         {problem.state === "resolved" && problem.resolved_at ? (
           <p className="mt-3 rounded-md border border-[#bde5cc] bg-[#f2fbf5] px-3 py-2 text-xs leading-5 text-[#257044]">
-            已于 {formatTimestamp(problem.resolved_at)} 自动确认恢复
+            {formatTimestamp(problem.resolved_at)} · {correction(problem)?.title ||
+              (problem.resolution_verification === "review_completed" ? "已完成核对" :
+                problem.resolution_verification === "review_read_restored" ? "读取已恢复，内容仍待核对" : "自动确认恢复")}
             {problem.resolution_verification === "same_object_operation_succeeded" ? "，依据是同一对象、同一操作后续成功" : ""}。
             {problem.resolution_verification === "same_object_content_verified" ? "本地、云端和同步基线的文件内容已核验一致。" : ""}
           </p>
@@ -439,7 +459,7 @@ function ProblemCenterLivePage({ layoutMode }: Props) {
         {compact ? <button type="button" onClick={() => setCompactDetailOpen(false)} className="mb-3 text-xs font-semibold text-[#3370ff]">← 返回问题列表</button> : null}
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="break-words text-lg font-semibold leading-7 text-[#102033]">{selected.title}</h2>
+            <h2 className="break-words text-lg font-semibold leading-7 text-[#102033]">{problemTitle(selected)}</h2>
             <p className="mt-1 break-words font-mono text-xs leading-5 text-[#52657a]">{selected.object_path || selected.object_key}</p>
           </div>
           <StatusPill label={problemStateLabels[selected.state] || selected.state} tone={problemSeverityTone(selected.severity)} />

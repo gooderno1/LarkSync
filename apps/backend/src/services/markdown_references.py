@@ -3,12 +3,32 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Iterator
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_inline.state_inline import StateInline
+
+
+def complete_rendered_links(text: str, links: list[tuple[str, str]]) -> bool:
+    """Compare actual hrefs, including repeats and fragments, with the renderer's intent."""
+    if not links:
+        return True
+    for tables in (False, True):
+        parser = MarkdownIt("commonmark")
+        if tables:
+            parser.enable("table")
+        expected = Counter((kind, parser.normalizeLink(url)) for kind, url in links)
+        observed = Counter(
+            (token.type, token.attrGet("src" if token.type == "image" else "href"))
+            for block in parser.parse(text) for token in (block.children or ())
+            if token.type in {"image", "link_open"}
+        )
+        if any(observed[key] != count for key, count in expected.items()):
+            return False
+    return True
 
 
 @dataclass(frozen=True)

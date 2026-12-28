@@ -16,7 +16,7 @@ from sqlalchemy import select
 from src.core.config import ConfigManager, SyncIntervalUnit
 from src.core.paths import data_dir
 from src.core.standby import EventJournal, PREWARM_SECONDS, WatchKey
-from src.db.models import SyncTombstone
+from src.db.models import SyncLink, SyncTombstone
 from src.db.session import get_session_maker
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_runtime import SyncRuntime
@@ -133,6 +133,7 @@ class DesktopStandby:
         for key, seq in list(self.unconfirmed.items()):
             task_id = key[1]
             if (task_id in self.runner._running_tasks or self.runner._pending_uploads.get(task_id)
+                    or task_id in self.runner._recheck_deletes
                     or ("upload", task_id) in self.scheduler.busy_slots):
                 continue
             self.journal.ack(key, seq)
@@ -166,6 +167,7 @@ class DesktopStandby:
             self._closing or self._lock.locked() or self.unconfirmed
             or self.journal.batch(0, 1) or any(r._pending_uploads.values())
             or r._running_tasks or r._pending_restarts or r._uploading_paths
+            or bool(r._startup_audits) or bool(r._scheduled_jobs) or bool(r._recheck_deletes)
             or any(not t.done() for t in r._tasks.values())
             or any(s.is_running for s in r.list_statuses().values())
             or self.app.state.watcher_manager.status()["running"]
@@ -187,6 +189,9 @@ class DesktopStandby:
         async with get_session_maker()() as session:
             pending = set((await session.scalars(
                 select(SyncTombstone.task_id).where(SyncTombstone.status.in_(("pending", "failed"))).distinct()
+            )).all())
+            pending.update((await session.scalars(
+                select(SyncLink.task_id).where(SyncLink.review_pending.is_(True)).distinct()
             )).all())
         # 最后一次检查与让出调度权之间不允许 await。
         deadlines = self.scheduler.idle_deadlines()

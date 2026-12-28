@@ -11,6 +11,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   network_remote: "网络与云端",
   local_io: "本地文件",
   system: "系统",
+  review: "历史核对",
   updater: "更新组件",
 };
 

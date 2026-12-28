@@ -5,11 +5,13 @@ from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
 
 from loguru import logger
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.db.models import SyncLink, SyncBlockState
+from src.db.models import SyncLink, SyncBlockState, SyncRunEvent
+from src.services.sync_event_store import SyncEventRecord
+from src.services.sync_run_event_service import SyncRunEventService
 from src.db.session import get_session_maker
 from src.core.account_context import current_account_id
 from src.db.models import LEGACY_ACCOUNT_ID
@@ -38,6 +40,16 @@ class SyncLinkItem:
     pair_role: str | None = None
     pair_path: str | None = None
     origin_hash: str | None = None
+    review_checked_at: float | None = None
+    review_seen_mtime: float | None = None
+    review_result: str | None = None
+
+    @property
+    def publication_pending(self) -> bool:
+        # The existing "adopt local" transaction clears both fields atomically.
+        # A body hash alone says nothing about the resources the user chose.
+        return (self.cloud_type in {"doc", "docx"} and not self.review_pending
+                and self.resource_sync_revision == "" and self.local_mtime == 0)
 
     @property
     def protected_binding(self) -> bool:
@@ -62,7 +74,7 @@ async def stream_local_signatures(
             yield signature
     else:
         async for link in stream_task_links(service, task_id):
-            yield link.local_path, link.local_size, link.local_mtime, link.local_hash
+            yield link.local_path, link.local_size, link.local_mtime, None if link.review_pending else link.local_hash
 
 
 class SyncLinkService:
@@ -95,6 +107,7 @@ class SyncLinkService:
         review_pending: bool | None = None,
         via_shortcut: bool | None = None,
         expected_pending: SyncLinkItem | None = None,
+        review_receipt: SyncEventRecord | None = None,
     ) -> SyncLinkItem:
         session_maker = self._session_maker or get_session_maker()
         updated_at = updated_at if updated_at is not None else time.time()
@@ -130,6 +143,8 @@ class SyncLinkService:
                         record.cloud_name = cloud_name
                     if via_shortcut is not None:
                         record.via_shortcut = via_shortcut
+                    if review_pending is not None or record.task_id != task_id:
+                        record.review_checked_at = record.review_seen_mtime = record.review_result = None
                     if record.review_pending and review_pending is False:
                         # Never allow pre-upgrade local block hashes to acknowledge a write.
                         await session.execute(delete(SyncBlockState).where(
@@ -188,6 +203,13 @@ class SyncLinkService:
                     cloud_name, review_pending = record.cloud_name, record.review_pending
                     via_shortcut = record.via_shortcut
                     pair = record.pair_role, record.pair_path, record.origin_hash
+                if review_receipt is not None:
+                    if (not expected_pending or review_pending or
+                            review_receipt.account_id != self._account_id() or
+                            review_receipt.task_id != task_id or review_receipt.path != local_path or
+                            review_receipt.status != "reviewed"):
+                        raise ValueError("核对凭据与映射不匹配")
+                    session.add(SyncRunEvent(**SyncRunEventService.row_from_record(review_receipt)))
                 await session.commit()
         except SQLAlchemyError:
             logger.exception("同步映射写入失败，未确认同步: {}", local_path)
@@ -265,13 +287,57 @@ class SyncLinkService:
 
     async def object_bindings(self, task_id: str, token: str) -> list[SyncLinkItem]:
         """All historical paths for this object, within one account and task."""
+        return await self.bindings_for_objects(task_id, {token})
+
+    async def bindings_for_objects(self, task_id: str, tokens: set[str]) -> list[SyncLinkItem]:
+        """Confirm the target and its ancestors in one account-scoped lookup."""
         maker = self._session_maker or get_session_maker()
         async with maker() as session:
             records = await session.scalars(select(SyncLink).where(
                 SyncLink.account_id == self._account_id(), SyncLink.task_id == task_id,
-                SyncLink.cloud_token == token,
+                SyncLink.cloud_token.in_(tokens),
             ))
             return [self._to_item(row) for row in records]
+
+    async def shared_bindings(self, task_id: str) -> list[SyncLinkItem]:
+        """Items for an informational view only. The token never leaves the service layer."""
+        scope = (
+            SyncLink.account_id == self._account_id(),
+            SyncLink.task_id == task_id,
+            SyncLink.cloud_type != "folder",
+            SyncLink.cloud_token != "",
+        )
+        groups = select(SyncLink.cloud_token, SyncLink.cloud_type).where(*scope).group_by(
+            SyncLink.cloud_token, SyncLink.cloud_type,
+        ).having(func.count() > 1).subquery()
+        stmt = select(SyncLink).join(groups, (
+            (groups.c.cloud_token == SyncLink.cloud_token)
+            & (groups.c.cloud_type == SyncLink.cloud_type)
+        )).where(*scope).order_by(SyncLink.local_path)
+        maker = self._session_maker or get_session_maker()
+        async with maker() as session:
+            return [self._to_item(record) for record in await session.scalars(stmt)]
+
+    async def record_review_attempt(
+        self, link: SyncLinkItem, result: str, observed_mtime: float | None
+    ) -> None:
+        """A retry hint only. Never change the byte baseline, binding, or write authority."""
+        if result not in {"review_required", "identity_review", "failed"}:
+            raise ValueError("无效的核对进度")
+        maker = self._session_maker or get_session_maker()
+        if link.account_id != self._account_id():
+            raise RuntimeError("核对账号已变化")
+        async with maker() as session, session.begin():
+            await session.execute(update(SyncLink).where(
+                SyncLink.account_id == link.account_id,
+                SyncLink.task_id == link.task_id,
+                SyncLink.local_path == link.local_path,
+                SyncLink.cloud_type == link.cloud_type,
+                SyncLink.cloud_token == link.cloud_token,
+                SyncLink.updated_at == link.updated_at,
+                SyncLink.review_checked_at == link.review_checked_at,
+                SyncLink.review_pending.is_(True),
+            ).values(review_checked_at=time.time(), review_seen_mtime=observed_mtime, review_result=result))
 
     async def pending_reviews(self, task_id: str) -> list[SyncLinkItem]:
         maker = self._session_maker or get_session_maker()
@@ -282,20 +348,41 @@ class SyncLinkService:
             ).order_by(SyncLink.local_path))
             return [self._to_item(row) for row in rows]
 
+    async def signatures_for_paths(
+        self, task_id: str, paths: set[str],
+    ) -> list[tuple[str, int | None, float | None, str | None]]:
+        """Use the scoped primary key for small watcher batches."""
+        maker = self._session_maker or get_session_maker()
+        async with maker() as session:
+            rows = await session.execute(select(
+                SyncLink.local_path, SyncLink.local_size, SyncLink.local_mtime, SyncLink.local_hash,
+                SyncLink.review_pending,
+            ).where(
+                SyncLink.account_id == self._account_id(), SyncLink.task_id == task_id,
+                SyncLink.local_path.in_(paths),
+            ))
+            return [(path, size, mtime, None if pending else digest)
+                    for path, size, mtime, digest, pending in rows]
+
     async def iter_local_signatures(
         self, task_id: str, *, batch_size: int = 256,
     ) -> AsyncIterator[tuple[str, int | None, float | None, str | None]]:
         """上传预检只使用路径、长度、修改时间和内容摘要，保留原有路径规范化和多账号隔离。"""
         session_maker = self._session_maker or get_session_maker()
-        stmt = select(SyncLink.local_path, SyncLink.local_size, SyncLink.local_mtime, SyncLink.local_hash).where(
+        stmt = select(
+            SyncLink.local_path, SyncLink.local_size, SyncLink.local_mtime, SyncLink.local_hash,
+            SyncLink.review_pending,
+        ).where(
             SyncLink.account_id == self._account_id(), SyncLink.task_id == task_id,
         ).execution_options(yield_per=batch_size)
         async with session_maker() as session:
             rows = await session.stream(stmt)
             try:
                 async for batch in rows.partitions(batch_size):
-                    for path, size, mtime, digest in batch:
-                        yield path, size, mtime, digest
+                    for path, size, mtime, digest, pending in batch:
+                        # Unverified baselines cannot prove equality. The independent
+                        # review queue is responsible for reading these documents.
+                        yield path, size, mtime, None if pending else digest
             finally:
                 await rows.close()
 
@@ -393,6 +480,9 @@ class SyncLinkService:
             pair_role=record.pair_role,
             pair_path=record.pair_path,
             origin_hash=record.origin_hash,
+            review_checked_at=record.review_checked_at,
+            review_seen_mtime=record.review_seen_mtime,
+            review_result=record.review_result,
         )
 
 

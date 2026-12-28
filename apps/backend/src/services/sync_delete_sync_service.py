@@ -13,7 +13,10 @@ from typing import Awaitable, Callable
 from loguru import logger
 
 from src.core.config import ConfigManager, DeletePolicy
-from src.services.drive_service import DriveService
+from src.services.docx_revision import parse_revision, read_revision
+from src.services.docx_service import DocxService
+from src.services.drive_service import DriveFile, DriveService
+from src.services.file_downloader import FileDownloader
 from src.services.file_workspace import IdentityChanged
 from src.services.review_flow import already_reviewed, delete_protected, reserve_for_review
 from src.services.sync_block_service import SyncBlockService
@@ -39,7 +42,11 @@ class SyncDeleteSyncService:
         block_service: SyncBlockService,
         should_ignore_path: ShouldIgnorePath,
         local_trash_dir_name: str,
+        docx_service: DocxService | None = None,
+        file_downloader: FileDownloader | None = None,
     ) -> None:
+        self._docs = docx_service
+        self._downloader = file_downloader
         self._link_service = link_service
         self._tombstone_service = tombstone_service
         self._block_service = block_service
@@ -476,9 +483,22 @@ class SyncDeleteSyncService:
                                 )
                                 continue
                             from src.services.file_workspace import confirmed_member
-                            await confirmed_member(task, binding, drive_service, links=self._link_service)
+                            parent, remote = await confirmed_member(
+                                task, binding, drive_service, links=self._link_service,
+                            )
                             if binding.cloud_type == "folder":
                                 await self._confirm_folder_members(task, binding, drive_service)
+                            else:
+                                await self._confirm_version(binding, remote)
+                            # Version reads can take time. A moved object or replaced
+                            # binding must not inherit the old request while we wait.
+                            new_parent, fresh = await confirmed_member(
+                                task, binding, drive_service, links=self._link_service,
+                            )
+                            if ((new_parent, fresh.name, fresh.modified_time)
+                                    != (parent, remote.name, remote.modified_time)
+                                    or await self._link_service.get_by_local_path(tombstone.local_path) != binding):
+                                raise IdentityChanged("删除前对象或映射已变化，保留云端内容")
                             # 列目录和网络重试可能跨过一次完整的原子保存。不可读不能等同缺失。
                             try:
                                 local_path.lstat()
@@ -578,7 +598,7 @@ class SyncDeleteSyncService:
                     )
                     record_event(status, SyncFileEvent(
                         path=tombstone.local_path, status="identity_review",
-                        message="删除时无法确认对象身份，已取消删除联动",
+                        message=f"已取消删除联动。{exc}",
                     ), task)
                 except Exception as exc:
                     await self._tombstone_service.mark_status(
@@ -604,6 +624,48 @@ class SyncDeleteSyncService:
                         exc,
                     )
 
+    async def _confirm_version(self, link: SyncLinkItem, item: DriveFile) -> None:
+        """An object ID survives edits. Deletion requires the last confirmed version too."""
+        from src.services.file_downloader import PUBLISHED_FILE
+
+        stamp = item.modified_time or ""
+        published_file = link.cloud_type == "file" and (link.cloud_revision or "").startswith(PUBLISHED_FILE)
+        publication = published_file or (link.cloud_type in {"doc", "docx"} and parse_revision(link.cloud_revision))
+        if (not link.local_hash or not stamp.isdecimal() or len(stamp) > 19
+                or not (link.cloud_mtime or (link.cloud_mtime == 0 and publication))):
+            raise IdentityChanged("无法核对云端修改时间或缺少原始摘要")
+        modified = float(stamp)
+        while modified >= 1e11:
+            modified /= 1000
+        if modified <= 0 or (link.cloud_mtime and modified != link.cloud_mtime):
+            raise IdentityChanged("云端对象已更新，保留云端内容")
+        if link.cloud_type in {"doc", "docx"}:
+            baseline = parse_revision(link.cloud_revision)
+            if not baseline:
+                raise IdentityChanged("缺少已核对的文档修订号")
+            docs = self._docs or DocxService()
+            try:
+                revision = await read_revision(docs, link.cloud_token)
+                if type(revision) is not int or revision != baseline:
+                    raise IdentityChanged("文档修订号已变化或无法核对")
+            finally:
+                if self._docs is None:
+                    await docs.close()
+        elif link.cloud_type == "file":
+            reader = self._downloader or FileDownloader()
+            try:
+                version = link.cloud_revision[len(PUBLISHED_FILE):] if published_file and link.cloud_revision else ""
+                if not await reader.matches_file(
+                    link.cloud_token, expected_hash=link.local_hash, expected_size=link.local_size,
+                    **({"expected_version": version} if version else {}),
+                ):
+                    raise IdentityChanged("飞书文件内容已变化，保留云端内容")
+            finally:
+                if self._downloader is None:
+                    await reader.close()
+        else:
+            raise IdentityChanged("该类型缺少可核对的云端版本，保留云端内容")
+
     async def _confirm_folder_members(
         self, task: SyncTaskItem, folder: SyncLinkItem, drive: DriveService,
     ) -> None:
@@ -619,10 +681,13 @@ class SyncDeleteSyncService:
                     raise IdentityChanged("目录存在多重映射，保留云端目录")
                 by_token[child.cloud_token] = child
         pending = [folder]
+        listings = {}
         seen = {folder.cloud_token}
         while pending:
             parent = pending.pop()
-            for item in await cloud_children(drive, parent.cloud_token):
+            entries = await cloud_children(drive, parent.cloud_token)
+            listings[parent.cloud_token] = entries
+            for item in entries:
                 link = by_token.get(item.token)
                 if not link or item.token in seen or item.shortcut_info:
                     raise IdentityChanged("云端目录包含新成员或身份不明的对象")
@@ -641,13 +706,12 @@ class SyncDeleteSyncService:
                 if item.type == "folder":
                     pending.append(link)
                     continue
-                if not link.local_hash or not link.cloud_mtime or not (item.modified_time or "").isdecimal():
-                    raise IdentityChanged("无法确认云端目录成员的已同步版本")
-                modified = float(item.modified_time)
-                while modified >= 1e11:
-                    modified /= 1000
-                if modified != link.cloud_mtime:
-                    raise IdentityChanged("云端子文件已更新，保留目录")
+                await self._confirm_version(link, item)
+        for token, original in reversed(listings.items()):
+            if sorted(await cloud_children(drive, token), key=lambda item: item.token) != sorted(
+                original, key=lambda item: item.token,
+            ):
+                raise IdentityChanged("删除前云端目录成员已变化，保留整个目录")
 
     async def cleanup_deleted_state(
         self,

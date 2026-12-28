@@ -948,6 +948,15 @@ async def _apply_schema_v16(conn) -> None:
 
 
 async def _apply_schema_v17(conn) -> None:
+    for field, kind in (
+        ("review_checked_at", "FLOAT"), ("review_seen_mtime", "FLOAT"), ("review_result", "TEXT"),
+    ):
+        await _ensure_column(conn, table="sync_links", column=field, column_type=kind, default_value=None)
+    for name, columns in (
+        ("idx_review_queue", "account_id, task_id, review_pending, local_path"),
+        ("idx_sync_object_bindings", "account_id, task_id, cloud_token, cloud_type"),
+    ):
+        await _ensure_index(conn, table="sync_links", index_name=name, columns_sql=columns)
     for column in ("review_files", "protected_files"):
         await _ensure_column(
             conn, table="sync_runs", column=column, column_type="INTEGER", default_value=0,
@@ -1037,7 +1046,7 @@ _SCHEMA_MIGRATIONS = [
     ),
     SchemaMigration(
         version=17,
-        description="分开记录待核对、保护拦截和实际失败，保留历史运行汇总",
+        description="分开记录待核对、保护拦截和实际失败，保留历史运行汇总及核对进度",
         upgrade=_apply_schema_v17,
     ),
 ]

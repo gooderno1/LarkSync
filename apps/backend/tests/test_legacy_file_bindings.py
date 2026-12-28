@@ -104,7 +104,13 @@ async def test_v14_migration_protects_old_docx_and_preserves_identity_once(tmp_p
     await dispose_engines()
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE sync_meta SET value='14' WHERE key='schema_version'")
-        for field in ["cloud_name", "review_pending", "via_shortcut"]:
+        # Recreate the historical schema, before either v17 index existed.
+        conn.execute("DROP INDEX IF EXISTS idx_review_queue")
+        conn.execute("DROP INDEX IF EXISTS idx_sync_object_bindings")
+        for field in [
+            "cloud_name", "review_pending", "via_shortcut", "review_checked_at", "review_result",
+            "review_seen_mtime",
+        ]:
             conn.execute("ALTER TABLE sync_links DROP COLUMN " + field)
     await init_db(url)
     await init_db(url)

@@ -20,7 +20,7 @@ from src.services.sync_link_service import SyncLinkItem, SyncLinkService
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import source_task
-from src.services.review_flow import already_reviewed, review_binding
+from src.services.review_flow import already_reviewed, count_review, review_binding
 from src.services.transcoder import DocxTranscoder
 
 UploadFileFn = Callable[..., Awaitable[None]]
@@ -130,8 +130,7 @@ class SyncMarkdownUploadService:
                 source_task(task), link, self._link_service, drive_service, docx_service,
                 self._review_projector,
             )
-            if event.status == "reviewed":
-                status.skipped_files += 1
+            count_review(status, event)
             self._record_event(status, event, task)
             return
         if link and link.cloud_type not in {"doc","docx","file"}:
@@ -207,6 +206,7 @@ class SyncMarkdownUploadService:
             file_hash=file_hash,
             markdown=markdown,
             drive_service=drive_service,
+            docx_service=docx_service,
             force=force,
         ):
             return
@@ -381,7 +381,8 @@ class SyncMarkdownUploadService:
             raise RuntimeError("上传期间引用资源发生变化，未确认同步")
         if not imported_doc and initial_revision and document.revision==initial_revision:
             raise RuntimeError("在线文档未取得新修订回执，保留待上传状态")
-        synced_at = link.updated_at if imported_doc and not (resource_signature or has_uploadable_images or table_render_repair_required) else time.time()
+        original_import = imported_doc and not (resource_signature or has_uploadable_images or table_render_repair_required)
+        synced_at = link.updated_at if original_import else time.time()
         cloud_revision = self._build_cloud_revision(
             link.cloud_token,
             synced_at,
@@ -401,7 +402,8 @@ class SyncMarkdownUploadService:
             local_size=file_size,
             local_mtime=mtime,
             cloud_revision=cloud_revision,
-            cloud_mtime=synced_at,
+            # The verified revision is the receipt. A local completion time is not a server timestamp.
+            cloud_mtime=link.cloud_mtime if original_import else 0.0,
             local_resource_signature=resource_signature,
             resource_sync_revision=cloud_revision,
         )

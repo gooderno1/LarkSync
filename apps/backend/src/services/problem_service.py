@@ -31,6 +31,7 @@ from src.core.config import ConfigManager
 from src.core.account_context import current_account_id
 from src.db.session import get_session_maker
 from src.services.sync_path_policy import should_ignore_sync_path
+from src.services.upgrade_alerts import PENDING, SHARED, reclassify_upgrade_alerts, settle_notifications
 
 
 CLASSIFIER_VERSION = "problem-classifier-v3"
@@ -48,6 +49,8 @@ RECOVERY_STATUSES = {
     "linked",
     "mirrored",
     "upload_verified",
+    "reviewed",
+    "review_required",
 }
 LEGACY_PROBLEM_EVENT_CURSOR_KEY = "problem_event_cursor_v3"
 PROBLEM_HISTORY_CURSOR_KEY = "problem_history_cursor_v3"
@@ -161,6 +164,7 @@ class ProblemService:
     ) -> None:
         self._session_maker = session_maker or get_session_maker()
         self._refresh_lock = asyncio.Lock()
+        self._upgrade_checked = False
         self._reconcile_cursor: tuple[float, str] | None = None
         self._ignore_hidden_cache_paths = ignore_hidden_cache_paths
 
@@ -176,6 +180,10 @@ class ProblemService:
         """建立实时消费基线；保留旧历史位置，但不在启动阶段继续重放。"""
         async with self._refresh_lock:
             async with self._session_maker() as session:
+                await reclassify_upgrade_alerts(session, self.normalize_object_path)
+                await settle_notifications(session)
+                await session.commit()
+                self._upgrade_checked = True
                 existing = await session.get(SyncMeta, PROBLEM_EVENT_CURSOR_KEY)
                 if existing is not None:
                     return False
@@ -336,6 +344,8 @@ class ProblemService:
                         if run_id:
                             problem.resolved_by_run_id = run_id
                         resolved += 1
+                    if decisions:
+                        await settle_notifications(session)
                     await session.commit()
                 if len(rows) < safe_batch_size:
                     self._reconcile_cursor = None
@@ -533,6 +543,8 @@ class ProblemService:
                         run_triggers.get(event.run_id or "")
                     ),
                 )
+                if classification.category == "review":
+                    object_key = self._review_key(event.path)
                 problem_fingerprints.add(
                     self.build_fingerprint(
                         source_kind="sync_event",
@@ -602,7 +614,11 @@ class ProblemService:
                     timestamp=last_event.timestamp,
                     event_id=last_event.id,
                 )
+            if not self._upgrade_checked or any(event.message in (PENDING, SHARED) for event in events):
+                await reclassify_upgrade_alerts(session, self.normalize_object_path)
+            await settle_notifications(session)
             await session.commit()
+            self._upgrade_checked = True
         return ProblemRefreshResult(events_seen=len(events), conflicts_seen=len(conflicts))
 
     async def _recount_legacy_occurrences(self, session: AsyncSession) -> None:
@@ -719,6 +735,10 @@ class ProblemService:
         session: AsyncSession, recovery: ProblemRecoveryFact,
     ) -> str:
         event = await session.get(SyncRunEvent, recovery.event_id)
+        if event is not None and event.status == "review_required":
+            return "review_read_restored"
+        if event is not None and event.status == "reviewed":
+            return "review_completed"
         if event is not None and event.status == "upload_verified":
             return "same_object_content_verified"
         return "same_object_operation_succeeded"
@@ -814,6 +834,8 @@ class ProblemService:
                 event.message,
                 operation_hint=operation_hint,
             )
+            if classification.category == "review":
+                object_key = self._review_key(event.path)
             object_kind = self.event_object_kind(event.path, task_root)
             operation_family = self.operation_family_for_problem(
                 classification.category,
@@ -1326,6 +1348,8 @@ class ProblemService:
             event.message,
             operation_hint=operation_hint,
         )
+        if classification.category == "review":
+            object_key = self._review_key(event.path)
         operation_family = self.operation_family_for_problem(
             classification.category, event.status, operation_hint=operation_hint,
         )
@@ -1382,6 +1406,7 @@ class ProblemService:
             if problems_by_fingerprint is not None:
                 problems_by_fingerprint[fingerprint] = problem
         elif problem.state == "resolved" and event.timestamp > problem.last_seen_at:
+            created_problem = True  # A recurrence needs a fresh notification after auto-settlement.
             problem.state = "open"
             problem.resolved_at = None
             problem.resolution_verification = "reopened_by_occurrence"
@@ -1434,6 +1459,8 @@ class ProblemService:
         if operation_family is None:
             return
         _, object_key = self.normalize_object_path(event.path, task_root)
+        if operation_family == "review":
+            object_key = self._review_key(event.path)
         resolution_key = self.build_resolution_key(
             task_id=event.task_id,
             object_key=object_key,
@@ -1454,8 +1481,13 @@ class ProblemService:
         rows = await session.execute(
             select(ProblemRecord)
             .where(ProblemRecord.account_id == event.account_id)
+            .where(ProblemRecord.task_id == event.task_id)
+            .where(ProblemRecord.operation_family == operation_family)
             .where(ProblemRecord.resolution_key == resolution_key)
-            .where(ProblemRecord.state.in_(["open", "in_progress", "waiting", "ignored"]))
+            .where(ProblemRecord.state.in_(
+                ["open", "in_progress", "waiting"] if operation_family == "review"
+                else ["open", "in_progress", "waiting", "ignored"]
+            ))
             .where(ProblemRecord.last_seen_at < event.timestamp)
         )
         for problem in rows.scalars().all():
@@ -1465,7 +1497,9 @@ class ProblemService:
             problem.resolved_by_run_id = event.run_id
             problem.resolved_by_event_id = event.id
             problem.resolution_verification = (
-                "same_object_content_verified" if event.status == "upload_verified"
+                "review_completed" if event.status == "reviewed"
+                else "review_read_restored" if event.status == "review_required"
+                else "same_object_content_verified" if event.status == "upload_verified"
                 else "same_object_operation_succeeded"
             )
             problem.ignored_reason = None
@@ -1520,6 +1554,8 @@ class ProblemService:
     ) -> str:
         if category in DIRECTIONAL_FAILURE_CATEGORIES and operation_hint in {"upload", "download"}:
             return operation_hint
+        if category == "review":
+            return "review"
         if category == "upload":
             return "upload"
         if category == "download":
@@ -1539,6 +1575,8 @@ class ProblemService:
     @staticmethod
     def operation_family_for_recovery(status: str) -> str | None:
         return {
+            "reviewed": "review",
+            "review_required": "review",
             "uploaded": "upload",
             "created": "upload",
             "linked": "upload",
@@ -1552,7 +1590,7 @@ class ProblemService:
     def actionability_for_category(category: str) -> str:
         if category == "conflict":
             return "manual_required"
-        if category in {"upload", "download", "conversion", "network_remote", "local_io"}:
+        if category in {"review", "upload", "download", "conversion", "network_remote", "local_io"}:
             return "auto_recovering"
         if category == "auth_permission":
             return "manual_required"
@@ -1682,6 +1720,8 @@ class ProblemService:
         status_key = status.strip().lower()
         error_code = cls.normalize_error_code(text, status_key)
         name = cls._display_name(path)
+        if status_key == "failed" and (message or "").startswith("历史核对读取失败 · "):
+            return _Classification("review", "medium", f"历史核对失败 · {name}", "保留双方内容，将自动重试只读核对。", error_code)
         if status_key == "conflict":
             return _Classification("conflict", "high", f"内容冲突 · {name}", "本地和云端均有变化，需要选择保留版本。", error_code)
         if status_key == "delete_pending":
@@ -1738,6 +1778,12 @@ class ProblemService:
             if match:
                 return match.group(1).lower()
         return fallback.strip().lower() or "unknown"
+
+    @staticmethod
+    def _review_key(path: str) -> str:
+        # Preserve the exact identity in the fingerprint as well as the
+        # recovery fact. Unicode case folding merges distinct live filenames.
+        return "review:" + hashlib.sha256(path.encode("utf-8")).hexdigest()
 
     @staticmethod
     def normalize_object_path(path: str, task_root: str | None) -> tuple[str, str]:

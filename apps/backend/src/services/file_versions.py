@@ -113,6 +113,48 @@ def compare_files(current: Path, selected: Path) -> Comparison:
     return result
 
 
+async def remote_history(
+    client: FeishuClient, base: str, file_token: str, cursor: str | None = None,
+) -> VersionPage:
+    params = {"only_tag": True, "page_size": 20}
+    if cursor:
+        if not NUMBER.fullmatch(cursor):
+            raise WorkspaceError("历史分页参数无效")
+        params["last_edit_time"] = cursor
+    url = f"{base}/open-apis/drive/v1/files/{file_token}/history"
+    response = await client.request_with_retry("GET", url, params=params)
+    if response.status_code != 200:
+        raise WorkspaceError("飞书版本列表暂不可用")
+    payload = response.json()
+    data = payload.get("data")
+    if payload.get("code") != 0 or not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise WorkspaceError("未取得有效的飞书版本列表")
+    page = VersionPage()
+    last = ""
+    for item in data["items"]:
+        last = str(item.get("edit_time", ""))
+        edited = float(last) if NUMBER.fullmatch(last) else None
+        while edited and edited >= 10**11:
+            edited /= 1000
+        if not item.get("version"):
+            continue
+        page.remote.append(
+            VersionRow(
+                source="remote",
+                version=str(item["version"]),
+                size=item.get("size"),
+                edited_at=edited,
+                deleted=item.get("is_deleted", False),
+                action={1: "上传", 2: "改名", 3: "已删除", 4: "恢复"}.get(item.get("type"), "版本"),
+            )
+        )
+    if data.get("has_more"):
+        if not NUMBER.fullmatch(last) or last == cursor:
+            raise WorkspaceError("飞书历史分页不完整，已停止操作")
+        page.next_cursor = last
+    return page
+
+
 class FileVersions:
     def __init__(self, workspace: FileWorkspace, client: FeishuClient):
         self.ws = workspace
@@ -123,43 +165,7 @@ class FileVersions:
     async def page(self, bound: BoundFile, cursor: str | None = None) -> VersionPage:
         if bound.link.cloud_type != "file":
             raise WorkspaceError("在线文档只支持查看本地保护副本")
-        params = {"only_tag": True, "page_size": 20}
-        if cursor:
-            if not NUMBER.fullmatch(cursor):
-                raise WorkspaceError("历史分页参数无效")
-            params["last_edit_time"] = cursor
-        url = f"{self.base}/open-apis/drive/v1/files/{bound.link.cloud_token}/history"
-        response = await self.client.request_with_retry("GET", url, params=params)
-        if response.status_code != 200:
-            raise WorkspaceError("飞书版本列表暂不可用")
-        payload = response.json()
-        data = payload.get("data")
-        if payload.get("code") != 0 or not isinstance(data, dict) or not isinstance(data.get("items"), list):
-            raise WorkspaceError("未取得有效的飞书版本列表")
-        page = VersionPage()
-        last = ""
-        for item in data["items"]:
-            last = str(item.get("edit_time", ""))
-            edited = float(last) if NUMBER.fullmatch(last) else None
-            while edited and edited >= 10**11:
-                edited /= 1000
-            if not item.get("version"):
-                continue
-            page.remote.append(
-                VersionRow(
-                    source="remote",
-                    version=str(item["version"]),
-                    size=item.get("size"),
-                    edited_at=edited,
-                    deleted=item.get("is_deleted", False),
-                    action={1: "上传", 2: "改名", 3: "已删除", 4: "恢复"}.get(item.get("type"), "版本"),
-                )
-            )
-        if data.get("has_more"):
-            if not NUMBER.fullmatch(last) or last == cursor:
-                raise WorkspaceError("飞书历史分页不完整，已停止操作")
-            page.next_cursor = last
-        return page
+        return await remote_history(self.client, self.base, bound.link.cloud_token, cursor)
 
     def can_restore(self, bound: BoundFile) -> bool:
         return bool(

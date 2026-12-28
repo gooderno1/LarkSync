@@ -8,11 +8,16 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
+from src.services.sync_event_store import SyncEventRecord
 from src.services.docx_revision import read_revision, stamp_revision
+from src.services.drive_service import DriveService
+from src.services.projection_guard import PartialProjection, assess_projection, confirmed_urls, direct_urls
 from src.services.docx_service import DocxService
 from src.services.file_versions import Comparison, compare_files
 from src.services.file_workspace import (
@@ -45,6 +50,104 @@ class Review(Comparison):
     resources: int
     saved_path: str | None = None
     verified: bool = False
+    transport_only: bool = False
+    projection_warning: str | None = None
+
+
+class ProjectedLinks(Mapping[str, Path]):
+    """Only materialize the paths actually requested by this projection."""
+
+    def __init__(self, source: Mapping[str, Path], root: Path, scratch: Path):
+        self.source = source
+        self.root = root
+        self.scratch = scratch
+        self.allowed: dict[tuple[str, str], str] = {}
+        self._url_pairs: dict[str, tuple[str, str]] = {}
+        self.archive_text: str | None = None
+        self.archive_links: list[tuple[str, str]] = []
+
+    def capture_url(self, cloud: str, local: str) -> str:
+        # Only mark rewritten URLs, never replace identical literals in the body.
+        marker = uuid4().hex
+        self._url_pairs[marker] = (cloud, local)
+        return marker
+
+    def resolve_urls(
+        self, text: str, links: list[tuple[str, str]],
+    ) -> tuple[str, list[tuple[str, str]]]:
+        if not self._url_pairs:
+            return text, links
+        archived = text
+        for marker, (cloud, local) in self._url_pairs.items():
+            if text.count(marker) != 1:
+                raise WorkspaceError("无法确认全部文档引用，保留原映射")
+            text = text.replace(marker, local)
+            archived = archived.replace(marker, cloud)
+        self.archive_text = archived
+        self.archive_links = [(kind, self._url_pairs.get(url, (url, url))[0]) for kind, url in links]
+        return text, [(kind, self._url_pairs.get(url, (url, url))[1]) for kind, url in links]
+
+    def permits_url(self, kind: str, token: str) -> bool:
+        return (kind, token) in self.allowed
+
+    def __getitem__(self, key: str) -> Path:
+        try:
+            relative = self.source[key].relative_to(self.root)
+        except ValueError as exc:
+            raise KeyError(key) from exc
+        if ".." in relative.parts:
+            raise KeyError(key)
+        return self.scratch / relative
+
+    def __iter__(self) -> Iterator[str]:
+        return (k for k in self.source if k in self)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def __bool__(self) -> bool:
+        # An overestimate on out-of-root entries is safe for lazy URL lookup.
+        return bool(self.source)
+
+
+def projection_needs_references(blocks: list[dict]) -> bool:
+    """Only file blocks and URLs consult the task-wide link resolver."""
+    from src.services.docx_parser import BLOCK_TYPE_FILE
+
+    stack: list[object] = list(blocks)
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            if "url" in value or value.get("block_type") == BLOCK_TYPE_FILE:
+                return True
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return False
+
+
+def same_markdown_body(path: Path, comparison: Comparison, rendered: str) -> bool:
+    """Never trim Markdown whitespace, fold case, normalize Unicode or rewrite a URL."""
+    if not comparison.current_hash or not comparison.current_size:
+        return False
+    if comparison.current_size > 4 * len(rendered) + 5:
+        return False
+    with path.open("rb") as stream:
+        raw = stream.read(comparison.current_size + 1)
+    if hashlib.sha256(raw).hexdigest() != comparison.current_hash:
+        raise IdentityChanged("正文在比较期间已变化，保留原映射")
+    try:
+        original = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return False
+    # The renderer emits LF and omits a final file terminator. Preserve any
+    # extra blank line, hard break or standalone CR as a real difference.
+    body = original.replace("\r\n", "\n")
+    if "\r" in body or "\x00" in body or "\r" in rendered or rendered.startswith("\ufeff"):
+        return False
+    return body == rendered or (
+        bool(rendered) and not rendered[-1].isspace() and body == rendered + "\n"
+    )
 
 
 def resource_manifest(base: Path, main: Path) -> dict[str, str]:
@@ -68,12 +171,33 @@ def copy_verified(source: Path, target: Path, digest: str) -> None:
 
 
 def archive_projection(
-    workspace: FileWorkspace, bound: BoundFile, main: Path, resources: dict[str, str], digest: str
+    workspace: FileWorkspace, bound: BoundFile, main: Path, resources: dict[str, str], digest: str,
+    external: dict[str, tuple[str, str]], linked: Path, archive_text: str | None,
 ) -> Path:
-    target = workspace.recovery_folder(bound) / main.name
+    # Preserve the task-relative layout inside a private recovery directory.
+    # A ../ reference must never escape this directory or resolve to a live file.
+    archive = workspace.recovery_folder(bound)
+    target = checked_path(archive, bound.relative)
+    if archive_text is not None:
+        archived = linked.parent / "raw-links.md"
+        FileWriter.write_markdown(archived, archive_text, 1)
+        digest = signature(archived)[0]
+    else:
+        archived = main
+    copies = {target: (archived, digest)}
     for rel, expected in resources.items():
-        copy_verified(main.parent / rel, checked_path(target.parent, rel), expected)
-    copy_verified(main, target, digest)
+        copies[checked_path(target.parent, rel)] = (main.parent / rel, expected)
+    for rel, (_, expected) in external.items():
+        dest = checked_path(archive, rel)
+        if dest == target or (dest in copies and copies[dest][1] != expected):
+            raise WorkspaceError("对照稿包含目标相同、内容不同的资源，已停止采用")
+        copies[dest] = (checked_path(linked, rel), expected)
+    for destination, (source, expected) in copies.items():
+        if destination != target:
+            copy_verified(source, destination, expected)
+    copy_verified(archived, target, digest)
+    if any(fingerprint(dest) != expected for dest, (_, expected) in copies.items()):
+        raise WorkspaceError("对照稿或附件在保存期间发生变化，已停止采用")
     return target
 
 
@@ -113,14 +237,17 @@ class LegacyDocuments:
     async def inspect(
         self,
         bound: BoundFile,
-        link_map: dict[str, Path],
+        link_map: Mapping[str, Path],
         *,
         action: Decision | None = None,
+        manual: bool = False,
+        drive: DriveService | None = None,
         proof: str | None = None,
         mtime: float = 0,
         cloud_name: str | None = None,
         cloud_parent: str | None = None,
         check_member: Callable[[], Awaitable[None]] | None = None,
+        load_references: Callable[[], Awaitable[Mapping[str, Path]]] | None = None,
     ) -> Review:
         link = bound.link
         if not link.review_pending or link.cloud_type not in {"doc", "docx"}:
@@ -133,18 +260,28 @@ class LegacyDocuments:
             sandbox = Path(name) / "projection"
             projected = sandbox / bound.relative
             projected.parent.mkdir(parents=True, exist_ok=True)
-            mapped = {
-                k: sandbox / v.relative_to(self.ws.root)
-                for k, v in link_map.items()
-                if v.is_relative_to(self.ws.root)
-            }
             blocks = await self.docs.list_blocks(token)
+            warning = assess_projection(blocks)
+            if warning and action not in (None, "copy"):
+                raise PartialProjection(warning + "。已保留两端，不允许依据预览采用任一侧")
+            targets = direct_urls(blocks)
+            if load_references is not None and (targets or projection_needs_references(blocks)):
+                link_map = await load_references()
+            mapped = ProjectedLinks(link_map, self.ws.root, sandbox)
+            mapped.allowed = await confirmed_urls(self.ws, drive, targets, link_map)
             # Preview, verification and archival are scratch reads. Installing a
             # projection still has to pass independent checks for every destination.
             with self.ws.project_resources(projected.parent, bound.path.parent, inspect_only=True):
                 text = await self.transcoder.to_markdown(
                     token, blocks, base_dir=projected.parent, link_map=mapped
                 )
+            archive_text = mapped.archive_text or text
+            if mapped.archive_links and action in ("copy", "cloud", "local"):
+                from src.services.markdown_references import complete_rendered_links
+
+                if not await asyncio.to_thread(complete_rendered_links, archive_text, mapped.archive_links):
+                    raise PartialProjection("归档后无法解析全部链接与页码")
+
             async def external_files(subdir: str) -> dict[str, tuple[str, str]]:
                 from src.services.docx_parser import BLOCK_TYPE_FILE
 
@@ -181,6 +318,9 @@ class LegacyDocuments:
                     current,
                     external,
                     observed,
+                    warning,
+                    sorted(mapped.allowed.items()),
+                    hashlib.sha256(archive_text.encode("utf-8")).hexdigest(),
                 ],
                 sort_keys=True,
             )
@@ -190,12 +330,15 @@ class LegacyDocuments:
                 proof=stamp,
                 resources_match=resources == current and external_match,
                 resources=len(resources) + len(external),
-                can_upload=bool(comparison.current_size and direction_allowed(self.ws.task, link, "upload")),
-                can_download=external_match and direction_allowed(self.ws.task, link, "download")
+                projection_warning=warning,
+                can_upload=not warning and bool(comparison.current_size and direction_allowed(self.ws.task, link, "upload")),
+                can_download=not warning and external_match and direction_allowed(self.ws.task, link, "download")
                 and all(allows_resource_download(bound.path.parent / rel, self.ws.task) for rel in resources),
             )
             if revision != await read_revision(self.docs, token):
                 raise IdentityChanged("核对期间云文档已变化，请重新预览")
+            if not warning and report.resources_match and report.current_hash != report.selected_hash:
+                report.transport_only = await asyncio.to_thread(same_markdown_body, bound.path, comparison, text)
             if action is None:
                 return report
             if action != "verify" and proof != stamp:
@@ -209,7 +352,8 @@ class LegacyDocuments:
             self.ws.protected_storage(bound)
             if action != "verify":
                 saved = await asyncio.to_thread(
-                    archive_projection, self.ws, bound, projected, resources, report.selected_hash
+                    archive_projection, self.ws, bound, projected, resources, report.selected_hash,
+                    external, Path(name) / "linked", archive_text if archive_text != text else None,
                 )
                 report.saved_path = str(saved)
             if action == "copy":
@@ -218,10 +362,11 @@ class LegacyDocuments:
                 await asyncio.to_thread(
                     keep_version, self.ws.task.id, bound.path, bound.path, report.current_hash
                 )
-            if action == "verify" and (
-                report.current_hash != report.selected_hash or not report.resources_match
-            ):
-                return report
+            if action == "verify":
+                if not report.resources_match:
+                    return report
+                if report.current_hash != report.selected_hash and not report.transport_only:
+                    return report
             if external and await external_files("linked-confirm") != external:
                 raise IdentityChanged("核对期间关联附件已更新，保留双方")
             if check_member is not None:
@@ -235,6 +380,10 @@ class LegacyDocuments:
                 or await asyncio.to_thread(external_hashes, external) != observed
             ):
                 raise IdentityChanged("提交前内容或映射已变化，保留现状")
+            if mapped.allowed and mapped.allowed != await confirmed_urls(
+                self.ws, drive, set(mapped.allowed), link_map
+            ):
+                raise IdentityChanged("引用目标的身份或位置已变化，保留原映射")
             if action == "cloud":
                 _, size, modified = await asyncio.to_thread(
                     install_projection,
@@ -251,7 +400,7 @@ class LegacyDocuments:
                 size, modified = report.selected_size, 0.0
             else:
                 digest, size, modified = await asyncio.to_thread(signature, bound.path)
-                if digest != report.selected_hash:
+                if digest != report.current_hash:
                     raise IdentityChanged("本地已变化，未确认旧映射")
             from src.services.sync_runner import SyncTaskRunner
 
@@ -271,6 +420,7 @@ class LegacyDocuments:
                 or await asyncio.to_thread(external_hashes, external) != observed
                 or await asyncio.to_thread(fingerprint, bound.path) != report.current_hash
                 or revision != await read_revision(self.docs, token)
+                or any(not link_map[token].is_file() for _, token in mapped.allowed)
             ):
                 raise IdentityChanged("生成基线时正文、附件或修订号已变化，保留原映射")
             await self.ws.links.upsert_link(
@@ -281,12 +431,21 @@ class LegacyDocuments:
                 cloud_parent_token=cloud_parent or link.cloud_parent_token,
                 cloud_name=cloud_name,
                 cloud_mtime=mtime,
-                local_hash=report.selected_hash,
+                local_hash=report.current_hash if action == "verify" else report.selected_hash,
                 local_size=size,
                 local_mtime=modified,
                 cloud_revision=confirmed_revision,
                 review_pending=False,
                 expected_pending=bound.link,
+                review_receipt=SyncEventRecord(
+                    timestamp=time.time(),
+                    account_id=self.ws.task.account_id,
+                    task_id=self.ws.task.id,
+                    task_name=self.ws.task.name or "",
+                    path=str(bound.path),
+                    status="reviewed",
+                    message="已完成手动核对，传输状态单独记录",
+                ) if manual else None,
                 local_resource_signature=resource_signature,
                 resource_sync_revision="" if action == "local" else confirmed_revision,
             )

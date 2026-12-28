@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 
 import os
+import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -11,12 +13,10 @@ from uuid import uuid4
 
 from src.services.transfer_guard import fingerprint, install_download, stage_download
 
-from loguru import logger
 
 from src.core.paths import data_dir
 from src.services.docx_parser import (
     BLOCK_TYPE_ADD_ONS,
-    BLOCK_TYPE_BULLET,
     BLOCK_TYPE_CALLOUT,
     BLOCK_TYPE_CODE,
     BLOCK_TYPE_DIVIDER,
@@ -36,6 +36,8 @@ from src.services.docx_parser import (
     BLOCK_TYPE_TEXT,
     BLOCK_TYPE_TODO,
     DocxParser,
+    direct_link,
+    markdown_href,
     LIST_BLOCK_TYPES,
     _normalize_table_cell_text,
     _resolve_ordered_index,
@@ -61,10 +63,6 @@ def _md_path(path: Path) -> str:
             .replace("(", "%28").replace(")", "%29").replace("#", "%23").replace("?", "%3F"))
 
 
-def _label(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-
-
 def _default_assets_root() -> Path:
     return data_dir() / "assets"
 
@@ -85,6 +83,12 @@ class MediaDownloader:
 
     async def close(self) -> None:
         await self._client.close()
+
+
+class _Separator(str):
+    """Layout spacing inserted by the renderer, distinct from an authored blank line."""
+
+
 class _LineBuffer:
     def __init__(self, blank_line: str = "") -> None:
         self.lines: list[str] = []
@@ -94,7 +98,7 @@ class _LineBuffer:
         if not block_lines:
             return
         if self.lines and self.lines[-1] != self._blank_line:
-            self.lines.append(self._blank_line)
+            self.lines.append(_Separator(self._blank_line))
         self.lines.extend(block_lines)
 
 
@@ -121,7 +125,7 @@ class DocxTranscoder:
         blocks: list[dict],
         *,
         base_dir: Path | None = None,
-        link_map: dict[str, Path] | None = None,
+        link_map: Mapping[str, Path] | None = None,
     ) -> str:
         resolved_base = Path(base_dir) if base_dir is not None else None
         resolved_link_map = link_map or {}
@@ -148,17 +152,36 @@ class DocxTranscoder:
             sheet_tables=sheet_tables,
         )
 
-        markdown = "\n".join(lines).strip()
+        # Traversal of a valid source tree does not prove the renderer consumed it.
+        # Fail before fetching resources if a rendering branch dropped a subtree.
+        missing = {b["block_id"] for b in blocks if b.get("block_id")
+                   and b.get("block_type") != BLOCK_TYPE_PAGE} - parser.rendered
+        if missing:
+            raise RuntimeError("转换未覆盖全部正文与资源，保留原文")
+        markdown = "\n".join(lines)
+        destinations: dict[str, str] = {}
         for items, is_image in ((images, True), (attachments, False)):
             for resource in items:
                 if resource.marker not in markdown:
                     raise RuntimeError("文档附件或图片未生成有效引用")
                 local = await self._save_resource(resource, resolved_base, is_image)
-                markdown = markdown.replace(resource.marker, _md_path(resource.relative.with_name(local.name)))
+                resolved = markdown_href(_md_path(resource.relative.with_name(local.name)))
+                destinations[resource.marker] = resolved
+                markdown = markdown.replace(resource.marker, resolved)
+        expected = [(kind, destinations.get(url, url)) for kind, url in parser.rendered_links]
+        resolve_urls = getattr(resolved_link_map, "resolve_urls", None)
+        if resolve_urls:
+            markdown, expected = resolve_urls(markdown, expected)
+        if expected:
+            from src.services.markdown_references import complete_rendered_links
+            from src.services.projection_guard import PartialProjection
+
+            if not await asyncio.to_thread(complete_rendered_links, markdown, expected):
+                raise PartialProjection("生成的 Markdown 无法完整解析原始链接和页码")
         return markdown
 
     async def check_mapped_attachments(
-        self, blocks: list[dict], link_map: dict[str, Path], root: Path, scratch: Path,
+        self, blocks: list[dict], link_map: Mapping[str, Path], root: Path, scratch: Path,
     ) -> dict[str, tuple[str, str]]:
         """An existing link changes rendering, never the need to verify file bytes."""
         from src.services.file_workspace import IdentityChanged, checked_path
@@ -238,7 +261,7 @@ class DocxTranscoder:
         attachments: list[_Resource],
         *,
         base_dir: Path | None,
-        link_map: dict[str, Path],
+        link_map: Mapping[str, Path],
         base_indent: str,
         quote_prefix: str,
         sheet_tables: dict[str, list[str]],
@@ -280,6 +303,7 @@ class DocxTranscoder:
                 buffer.add_block(lines)
                 continue
 
+            parser.rendered.add(block_id)
             lines = self._render_block(
                 block,
                 parser,
@@ -307,7 +331,7 @@ class DocxTranscoder:
         attachments: list[_Resource],
         *,
         base_dir: Path | None,
-        link_map: dict[str, Path],
+        link_map: Mapping[str, Path],
         base_indent: str,
         quote_prefix: str,
         sheet_tables: dict[str, list[str]],
@@ -327,6 +351,7 @@ class DocxTranscoder:
             if not block:
                 continue
             text = parser.text_from_block(block, strip=False)
+            parser.rendered.add(block_id)
             effective_marker = marker
             if list_type == BLOCK_TYPE_TODO:
                 todo = block.get("todo") or {}
@@ -340,7 +365,7 @@ class DocxTranscoder:
                 ordered_index = _resolve_ordered_index(ordered_index, sequence)
                 effective_marker = f"{ordered_index}. "
             text_lines = self._split_multiline_text(text)
-            first_line = f"{effective_marker}{text_lines[0]}".rstrip()
+            first_line = f"{effective_marker}{text_lines[0]}" if text_lines[0] else effective_marker.rstrip()
             lines.append(self._line_with_prefix(prefix, first_line, keep_blank=keep_blank))
             continuation_prefix = f"{prefix}{' ' * len(effective_marker)}"
             for continuation in text_lines[1:]:
@@ -376,7 +401,7 @@ class DocxTranscoder:
         attachments: list[_Resource],
         *,
         base_dir: Path | None,
-        link_map: dict[str, Path],
+        link_map: Mapping[str, Path],
         base_indent: str,
         quote_prefix: str,
         sheet_tables: dict[str, list[str]],
@@ -407,11 +432,9 @@ class DocxTranscoder:
 
         if BLOCK_TYPE_HEADING_MIN <= (block_type or 0) <= BLOCK_TYPE_HEADING_MAX:
             level = block_type - 2
-            text = parser.text_from_block(block)
-            if not text:
-                return []
-            line = f"{'#' * level} {text}".strip()
-            lines = [self._line_with_prefix(prefix, line, keep_blank=keep_blank)]
+            text = parser.text_from_block(block, strip=False)
+            line = f"{'#' * level} {text}"
+            lines = [self._line_with_prefix(prefix, line, keep_blank=keep_blank)] if text else []
             children = parser.children_ids(block.get("block_id", ""))
             if children:
                 child_lines = self._render_block_ids(
@@ -427,7 +450,7 @@ class DocxTranscoder:
                     sheet_tables=sheet_tables,
                 )
                 if lines and child_lines and lines[-1] != "":
-                    lines.append("")
+                    lines.append(_Separator(""))
                 lines.extend(child_lines)
             return lines
 
@@ -457,7 +480,7 @@ class DocxTranscoder:
                     sheet_tables=sheet_tables,
                 )
                 if lines and child_lines and lines[-1] != "":
-                    lines.append("")
+                    lines.append(_Separator(""))
                 lines.extend(child_lines)
             return lines
 
@@ -512,7 +535,7 @@ class DocxTranscoder:
             relative_path = self._assets_relative / document_id / filename
             resource = _Resource(token, output_path, relative_path)
             images.append(resource)
-            line = f"![]({resource.marker})"
+            line = parser.render_link("", resource.marker, image=True)
             return [self._line_with_prefix(prefix, line, keep_blank=keep_blank)]
 
         if block_type == BLOCK_TYPE_FILE:
@@ -522,7 +545,7 @@ class DocxTranscoder:
             safe_name = sanitize_filename(name)
             if base_dir and token in link_map:
                 rel_link = self._relative_link(base_dir, link_map[token])
-                line = f"[{_label(name)}]({_md_path(Path(rel_link))})"
+                line = parser.render_link(name, _md_path(Path(rel_link)))
                 return [self._line_with_prefix(prefix, line, keep_blank=keep_blank)]
             if not base_dir:
                 return [self._line_with_prefix(prefix, name, keep_blank=keep_blank)]
@@ -530,7 +553,7 @@ class DocxTranscoder:
             rel = Path(self._attachments_dir_name) / safe_name
             resource = _Resource(token, attachments_dir / safe_name, rel)
             attachments.append(resource)
-            line = f"[{_label(name)}]({resource.marker})"
+            line = parser.render_link(name, resource.marker)
             return [self._line_with_prefix(prefix, line, keep_blank=keep_blank)]
 
         if block_type == BLOCK_TYPE_DIVIDER:
@@ -601,7 +624,7 @@ class DocxTranscoder:
         attachments: list[_Resource],
         *,
         base_dir: Path | None,
-        link_map: dict[str, Path],
+        link_map: Mapping[str, Path],
         base_indent: str,
         quote_prefix: str,
         sheet_tables: dict[str, list[str]],
@@ -610,7 +633,7 @@ class DocxTranscoder:
         blank_line = new_quote_prefix.rstrip()
         buffer = _LineBuffer(blank_line=blank_line)
 
-        text = parser.text_from_block(block)
+        text = parser.text_from_block(block, strip=False)
         if text:
             prefix = f"{new_quote_prefix}{base_indent}"
             buffer.add_block([self._line_with_prefix(prefix, text, keep_blank=True)])
@@ -642,7 +665,7 @@ class DocxTranscoder:
         attachments: list[_Resource],
         *,
         base_dir: Path | None,
-        link_map: dict[str, Path],
+        link_map: Mapping[str, Path],
         sheet_tables: dict[str, list[str]],
     ) -> list[str]:
         table = block.get("table") or {}
@@ -687,12 +710,13 @@ class DocxTranscoder:
         attachments: list[_Resource],
         *,
         base_dir: Path | None,
-        link_map: dict[str, Path],
+        link_map: Mapping[str, Path],
         sheet_tables: dict[str, list[str]],
     ) -> str:
         cell = parser.get_block(cell_id)
         if not cell:
             return ""
+        parser.rendered.add(cell_id)
         children = cell.get("children") or []
         if children:
             lines = self._render_block_ids(
@@ -707,7 +731,7 @@ class DocxTranscoder:
                 quote_prefix="",
                 sheet_tables=sheet_tables,
             )
-            visible = [line for line in lines if line != ""]
+            visible = [line for line in lines if not (isinstance(line, _Separator) and not line)]
             if not visible:
                 return ""
             formatted = [self._format_table_cell_line(line) for line in visible]
@@ -733,6 +757,8 @@ class DocxTranscoder:
     def _format_table_cell_line(line: str) -> str:
         if not line:
             return ""
+        # Only unescaped separators end a cell. Keep literal backslashes.
+        line = re.sub(r"(\\*)\|", lambda m: m[1] + ("\\" if len(m[1]) % 2 == 0 else "") + "|", line)
         stripped = line.lstrip(" ")
         if stripped == line:
             return line
@@ -740,17 +766,27 @@ class DocxTranscoder:
         return f"{'&nbsp;' * leading}{stripped}"
 
     def _build_link_rewriter(
-        self, base_dir: Path | None, link_map: dict[str, Path]
+        self, base_dir: Path | None, link_map: Mapping[str, Path]
     ) -> Callable[[str], str] | None:
         if base_dir is None or not link_map:
             return None
-        tokens = sorted(link_map.keys(), key=len, reverse=True)
-
         def _rewrite(url: str) -> str:
-            for token in tokens:
-                if token in url:
-                    return self._relative_link(base_dir, link_map[token])
-            return url
+            # Look up one complete object ID. Substrings in query parameters,
+            # unrelated domains and longer tokens never identify a binding.
+            parsed = direct_link(url)
+            if parsed is None:
+                return url
+            kind, token, suffix = parsed
+            permit = getattr(link_map, "permits_url", None)
+            if permit is not None and not permit(kind, token):
+                return url
+            target = link_map.get(token)
+            if target is None:
+                return url
+            relative = self._relative_link(base_dir, target)
+            local = markdown_href(_md_path(Path(relative)) + suffix)
+            capture = getattr(link_map, "capture_url", None)
+            return capture(url, local) if capture is not None else local
 
         return _rewrite
 
@@ -818,7 +854,7 @@ class DocxTranscoder:
             .replace("\u2029", "\n")
             .replace("\u000b", "\n")
         )
-        lines = [line.rstrip() for line in normalized.split("\n")]
+        lines = normalized.split("\n")
         return lines if lines else [""]
 
     async def close(self) -> None:

@@ -108,6 +108,7 @@ class SyncUploadOrchestrationService:
         status: SyncTaskStatus,
         paths: Iterable[Path],
         runtime: UploadRuntimeServices,
+        claim: Callable[[Path], bool] | None = None,
         allow_deletes: bool = True,
         force_paths: set[str] | None = None,
     ) -> None:
@@ -121,6 +122,10 @@ class SyncUploadOrchestrationService:
             status.total_files += len(path_list)
             begin_phase("uploading", direction="upload", total=len(path_list))
             for path in path_list:
+                if claim is not None and not claim(path):
+                    status.total_files -= 1
+                    advance_item()
+                    continue
                 observe_item(str(path))
                 await self._upload_with_guard(
                     task=task,

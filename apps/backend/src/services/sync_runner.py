@@ -3,14 +3,13 @@ from __future__ import annotations
 import asyncio
 import difflib
 import hashlib
-import os
 import re
 import time
 import uuid
-from contextlib import suppress, contextmanager
+from contextlib import AsyncExitStack, suppress, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, Literal
+from typing import TYPE_CHECKING, Callable, Iterable
 
 if TYPE_CHECKING:
     from src.services.desktop_standby import DesktopStandby, TrayWatch
@@ -34,10 +33,10 @@ from src.services.feishu_client import activate_cloud_root_scope, reset_cloud_ro
 from src.services.markdown_blocks import hash_block, split_markdown_blocks
 from src.services.path_sanitizer import sanitize_filename, sanitize_path_segment
 from src.services.import_task_service import ImportTaskService
-from src.services.export_task_service import ExportTaskError, ExportTaskResult, ExportTaskService
+from src.services.export_task_service import ExportTaskResult, ExportTaskService
 from src.services.conflict_service import ConflictService
 from src.services.sync_block_service import BlockStateItem, SyncBlockService
-from src.services.sync_event_store import SyncEventRecord, SyncEventStore
+from src.services.sync_event_store import SyncEventStore
 from src.services.sync_event_pipeline import SyncEventPipeline
 from src.services.sync_delete_sync_service import SyncDeleteSyncService
 from src.services.sync_download_support_service import (
@@ -55,13 +54,15 @@ from src.services.sync_path_policy import iter_sync_local_files, should_ignore_s
 from src.services.sync_cloud_folder_service import SyncCloudFolderService
 from src.services.sync_markdown_cloud_doc_service import SyncMarkdownCloudDocService
 from src.services.binding_index import BindingIndex
-from src.services.review_flow import review_run
+from src.services.review_flow import (
+    already_reviewed, count_review, reserve_ambiguous_folders, review_binding, review_due, review_order, review_run,
+)
 from src.services.file_workspace import IdentityChanged
 from src.services.sync_markdown_upload_service import SyncMarkdownUploadService
 from src.services.sync_run_event_service import SyncRunEventService
 from src.services.sync_run_service import SyncRunService
 from src.services.sync_task_check_state_service import SyncTaskCheckStateService
-from src.services.sync_runner_state import SYNC_LOG_LIMIT, SyncFileEvent, SyncState, SyncTaskStatus
+from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_runtime import (
     SyncRuntime, runtime_scope, runtime_operation, runtime_item, begin_phase, discover_items,
 )
@@ -103,8 +104,12 @@ _MD_SYNC_MODE_VALUES = {
     _MD_SYNC_MODE_DOC_ONLY,
 }
 _STARTUP_ADD_ONLY_THRESHOLD_SECONDS = 48 * 3600
+STARTUP_HASH_FILES = 128
+STARTUP_HASH_BYTES = 32 * 1024 * 1024
+
 _CHECK_ONLY_EVENT_STATUSES = {
     "queued",
+    "needs_review",
     "reconcile_finished",
     "reconcile_started",
     "skipped",
@@ -166,6 +171,9 @@ class SyncTaskRunner:
         self._export_poll_interval = max(0.0, export_poll_interval)
         self._statuses: dict[str, SyncTaskStatus] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._scheduled_jobs: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._cancelled_checks: set[asyncio.Task[None]] = set()
+        self._schedule_locks: dict[str, asyncio.Lock] = {}
         self.desktop_standby: DesktopStandby | None = None
         self._watchers: dict[str, WatcherService | TrayWatch] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -182,6 +190,9 @@ class SyncTaskRunner:
         self._task_meta: dict[str, SyncTaskItem] = {}
         self._pending_restarts: dict[str, SyncTaskItem] = {}
         self._initial_upload_scanned: set[str] = set()
+        self._startup_audits: dict[str, asyncio.Task[None]] = {}
+        self._audit_slot = asyncio.Semaphore(1)
+        self._scan_generation: dict[str, int] = {}
         self._cloud_folder_service = SyncCloudFolderService(
             link_service=self._link_service,
             should_ignore_path=self._should_ignore_path,
@@ -194,6 +205,8 @@ class SyncTaskRunner:
             block_service=self._block_service,
             should_ignore_path=self._should_ignore_path,
             local_trash_dir_name=_LOCAL_TRASH_DIR_NAME,
+            docx_service=self._docx_service,
+            file_downloader=self._file_downloader,
         )
         self._markdown_cloud_doc_service = SyncMarkdownCloudDocService(
             resolve_cloud_parent=self._resolve_cloud_parent,
@@ -316,12 +329,12 @@ class SyncTaskRunner:
             self._release_run(task_id)
 
     @contextmanager
-    def _execution(self, task_id: str):
+    def _execution(self, task_id: str, *, scheduled: bool = False):
         """Only the actual worker may release its slot, including on cleanup errors."""
         self._executing_tasks.add(task_id)
         self._running_tasks.add(task_id)
         try:
-            with review_run():
+            with review_run(scheduled=scheduled):
                 yield
         finally:
             if self._tasks.get(task_id) is asyncio.current_task():
@@ -356,6 +369,10 @@ class SyncTaskRunner:
         event: SyncFileEvent,
         task: SyncTaskItem | None = None,
     ) -> None:
+        if event.status == "review_deferred":
+            # Keep queue totals without writing thousands of duplicate events.
+            status.review_files += 1
+            return
         if (
             status.trigger_source == "scheduled_download"
             and status.current_run_id is None
@@ -396,12 +413,13 @@ class SyncTaskRunner:
         self._ensure_watcher(task)
 
     def stop_watcher(self, task_id: str) -> None:
+        self._recheck_deletes.discard(task_id)
         self._stop_watcher(task_id)
 
     async def close(self) -> None:
         # 任务收尾会从 _tasks 注销自身。固定快照，并禁止退出过程中重启任务。
         self._pending_restarts.clear()
-        jobs = tuple(self._tasks.values())
+        jobs = (*self._tasks.values(), *self._startup_audits.values(), *self._scheduled_jobs.values())
         for task in jobs:
             if task and not task.done():
                 task.cancel()
@@ -410,6 +428,8 @@ class SyncTaskRunner:
                 with suppress(asyncio.CancelledError):
                     await task
         self._tasks.clear()
+        self._scheduled_jobs.clear()
+        self._startup_audits.clear()
         self._running_tasks.clear()
         self._pending_restarts.clear()
         self._pending_uploads.clear()
@@ -473,6 +493,7 @@ class SyncTaskRunner:
             return await self.run_task(task)
 
     def cancel_task(self, task_id: str, *, preserve_pending_restart: bool = False) -> None:
+        self._cancel_scheduled(task_id)
         task = self._tasks.get(task_id)
         if task and not task.done():
             task.cancel()
@@ -488,6 +509,7 @@ class SyncTaskRunner:
             self._running_tasks.discard(task_id)
         if not preserve_pending_restart:
             self._pending_uploads.pop(task_id, None)
+            self._recheck_deletes.discard(task_id)
             self._pending_restarts.pop(task_id, None)
         self._stop_watcher(task_id)
 
@@ -497,6 +519,7 @@ class SyncTaskRunner:
         running = task.id in self._running_tasks
         active = self._tasks.get(task.id)
         if not running and (active is None or active.done()):
+            self._cancel_scheduled(task.id)
             return self.start_task(task)
         status = current or self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
         self._pending_restarts[task.id] = task
@@ -617,10 +640,68 @@ class SyncTaskRunner:
                     ),
                     task,
                 )
-                await self._finalize_run_status(task, status)
+                await self._finalize_run_status(task, status, advance_sync=False)
                 reset_cloud_root_scope(cloud_scope)
 
+    def _cancel_scheduled(self, task_id: str) -> None:
+        for (key, _), job in tuple(self._scheduled_jobs.items()):
+            if key == task_id and not job.done() and job not in self._cancelled_checks:
+                self._cancelled_checks.add(job)
+                job.cancel()
+
+    async def _scheduled(self, task: SyncTaskItem, direction: str) -> None:
+        # The scheduler owns a long-lived timer. Give this single invocation a
+        # cancellable child, including all reads before _execution takes the slot.
+        key = (task.id, direction)
+        if key in self._scheduled_jobs or task.id in self._editing_tasks:
+            return
+
+        async def check() -> None:
+            current = task
+            lookup = getattr(self._task_service, "get_task", None)
+            if callable(lookup):
+                # The timer may have waited for a semaphore across a pause or edit.
+                current = await lookup(task.id)
+                if not current or current.account_id != task.account_id:
+                    return
+            if not current.enabled or not task_supports_direction(current, direction):
+                return
+            if current.id in self._editing_tasks or current.id in self._running_tasks:
+                return
+            if direction == "upload":
+                await self._scheduled_upload(current)
+            else:
+                await self._scheduled_download(current)
+
+        async def serialized_check() -> None:
+            # Two independent timers can become due together. Queue the second
+            # direction, including a daily download, for the end of the first.
+            async with self._schedule_locks.setdefault(task.id, asyncio.Lock()):
+                await check()
+
+        job = asyncio.create_task(serialized_check())
+        self._scheduled_jobs[key] = job
+        try:
+            # External scheduler shutdown must still propagate cancellation.
+            outcome, = await asyncio.gather(job, return_exceptions=True)
+            if isinstance(outcome, asyncio.CancelledError) and job in self._cancelled_checks:
+                return
+            if isinstance(outcome, BaseException):
+                raise outcome
+        finally:
+            self._cancelled_checks.discard(job)
+            if self._scheduled_jobs.get(key) is job:
+                self._scheduled_jobs.pop(key)
+            if not any(job_id == task.id for job_id, _ in self._scheduled_jobs):
+                self._schedule_locks.pop(task.id, None)
+
     async def run_scheduled_upload(self, task: SyncTaskItem) -> None:
+        await self._scheduled(task, "upload")
+
+    async def run_scheduled_download(self, task: SyncTaskItem) -> None:
+        await self._scheduled(task, "download")
+
+    async def _scheduled_upload(self, task: SyncTaskItem) -> None:
         if self.desktop_standby is not None:
             await self.desktop_standby.drain()
         if task.id in self._running_tasks:
@@ -649,11 +730,14 @@ class SyncTaskRunner:
             return
         # 离线目录没有提供任何缺失证据。下次恢复后需重新扫描离线编辑。
         if not Path(task.local_path).is_dir():
-            self._initial_upload_scanned.discard(task.id)
+            self._invalidate_startup_scan(task.id)
             return
         # 首次调度时，将未绑定或已变更的文件加入待上传队列
         if task.id not in self._initial_upload_scanned:
+            generation = self._scan_generation.get(task.id, 0)
             await self._scan_for_unlinked_files(task)
+            if generation != self._scan_generation.get(task.id, 0):
+                return
             self._initial_upload_scanned.add(task.id)
 
         pending = self._pending_uploads.get(task.id) or {}
@@ -662,6 +746,7 @@ class SyncTaskRunner:
         if task.id in self._running_tasks:
             return
         ready_paths: list[Path] = []
+        original_times: dict[str, float] = {}
         if pending:
             now = time.time()
             ready_keys = [
@@ -673,17 +758,40 @@ class SyncTaskRunner:
             # 映射读取中断时保留事件。检查期间收到的新改动仍按自己的静默期处理。
             original_times = {path: pending[path] for path in ready_keys}
             ready_paths = await self._filter_unchanged_ready_paths(task, ready_paths)
-            for path, timestamp in original_times.items():
-                if pending.get(path) == timestamp:
-                    pending.pop(path)
-            ready_paths = [path for path in ready_paths if str(path) not in pending]
-        # A manual/download run may have claimed this task while signatures were read.
+        # Do not consume any watcher event before all reads succeed and the
+        # same task's execution slot is still available.
         if task.id in self._running_tasks:
-            pending = self._pending_uploads.setdefault(task.id, {})
-            for path in ready_paths:
-                pending.setdefault(str(path), time.time() - self._upload_quiet_window_seconds)
             return
-        if not ready_paths and not has_pending_tombstone and task.id not in self._recheck_deletes:
+        reviews = (
+            await self._link_service.pending_reviews(task.id)
+            if hasattr(self._link_service, "pending_reviews") else []
+        )
+        if task.id in self._running_tasks:
+            return
+        # Keep watcher entries until their own consumer takes responsibility.
+        # A review can be cancelled, or a fresh edit can restart the quiet window.
+        pending = self._pending_uploads.get(task.id, {})
+        eligible = {key for key, at in original_times.items() if pending.get(key) == at}
+        changed = {Path(key) for key in eligible if original_times[key] > 0}
+        pending_paths = {Path(link.local_path) for link in reviews}
+        quiet = {Path(name) for name in pending if name not in eligible}
+        review_items = [
+            link for link in reviews
+            if Path(link.local_path) not in quiet
+            and not self._should_ignore_path(task, Path(link.local_path))
+            and path_supports_direction(task, Path(link.local_path), "upload")
+        ]
+        ready_paths = [path for path in ready_paths if str(path) in eligible and path not in pending_paths]
+        keep = {str(path) for path in ready_paths} | {str(Path(link.local_path)) for link in review_items}
+        for key in eligible - keep:
+            pending.pop(key)
+        transfer_due = bool(ready_paths or has_pending_tombstone or task.id in self._recheck_deletes)
+        review_work = any(
+            review_due(link, changed=Path(link.local_path) in changed) for link in review_items
+        )
+        if not transfer_due and not review_work:
+            for key in eligible & keep:
+                pending.pop(key)
             if self._check_state_service is not None:
                 now = time.time()
                 await self._check_state_service.mark_finished(
@@ -694,7 +802,7 @@ class SyncTaskRunner:
                     change_count=0,
                 )
             return
-        with self._execution(task.id):
+        with self._execution(task.id, scheduled=True):
             self._task_meta[task.id] = task
             status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
             self._reset_status(
@@ -704,18 +812,45 @@ class SyncTaskRunner:
                 trigger_source="scheduled_upload",
                 runtime=observation,
             )
-            await self._persist_run_started(task, status)
-            if self._check_state_service is not None and status.started_at is not None:
-                await self._check_state_service.mark_started(
-                    task_id=task.id,
-                    trigger_source="scheduled_upload",
-                    started_at=status.started_at,
-                )
             cloud_scope = activate_cloud_root_scope(task.cloud_folder_token)
+            transferred = False
             try:
-                await self._run_additive_reconciliation_if_needed(task, status)
-                self._recheck_deletes.discard(task.id)
-                await self._run_upload_paths(task, status, ready_paths)
+                await self._persist_run_started(task, status)
+                if self._check_state_service is not None and status.started_at is not None:
+                    await self._check_state_service.mark_started(
+                        task_id=task.id,
+                        trigger_source="scheduled_upload",
+                        started_at=status.started_at,
+                    )
+                if review_items:
+                    await self._review_upload_batch(task, status, review_items, changed, original_times)
+                if transfer_due:
+                    await self._run_additive_reconciliation_if_needed(task, status)
+                    current = self._pending_uploads.get(task.id, {})
+                    dispatch = [path for path in ready_paths
+                                if current.get(str(path)) == original_times[str(path)]]
+                    if dispatch or has_pending_tombstone or task.id in self._recheck_deletes:
+                        def claim(path: Path) -> bool:
+                            # A failed prefill dispatched no writes. Leave those
+                            # events queued. After dispatch retries need a receipt.
+                            key = str(path)
+                            queue = self._pending_uploads.get(task.id, {})
+                            if queue.get(key) != original_times[key]:
+                                return False
+                            queue.pop(key)
+                            return True
+
+                        # Claim the outstanding scan before it starts. A watcher
+                        # event arriving after its listing belongs to the next scan.
+                        claimed_deletes = task.id in self._recheck_deletes
+                        self._recheck_deletes.discard(task.id)
+                        try:
+                            await self._run_upload_paths(task, status, dispatch, claim=claim)
+                            transferred = True
+                        finally:
+                            cancelled = asyncio.current_task() in self._cancelled_checks
+                            if claimed_deletes and not transferred and (not cancelled or task.id in self._pending_restarts):
+                                self._recheck_deletes.add(task.id)
                 status.state = status.outcome()
                 status.finished_at = time.time()
             except asyncio.CancelledError:
@@ -742,13 +877,46 @@ class SyncTaskRunner:
                     ),
                     task,
                 )
-                await self._finalize_run_status(task, status)
+                await self._finalize_run_status(task, status, advance_sync=transferred)
                 reset_cloud_root_scope(cloud_scope)
 
-    async def run_scheduled_download(self, task: SyncTaskItem) -> None:
+    async def _review_upload_batch(
+        self, task: SyncTaskItem, status: SyncTaskStatus, items: list[SyncLinkItem], changed: set[Path],
+        original_times: dict[str, float],
+    ) -> None:
+        """No transfer/deletion services are constructed for a review-only wakeup."""
+        async with AsyncExitStack() as stack:
+            drive = self._drive_service or DriveService()
+            if self._drive_service is None:
+                stack.push_async_callback(drive.close)
+            docs = self._docx_service or DocxService()
+            if self._docx_service is None:
+                stack.push_async_callback(docs.close)
+            projector = self._transcoder or DocxTranscoder()
+            if self._transcoder is None:
+                stack.push_async_callback(projector.close)
+            begin_phase("checking", direction="upload", total=len(items))
+            for link in sorted(items, key=review_order):
+                path = Path(link.local_path)
+                if already_reviewed(path):
+                    continue
+                status.total_files += 1
+                with runtime_item(link.local_path):
+                    event = await review_binding(
+                        task, link, self._link_service, drive, docs, projector, changed=path in changed
+                    )
+                if event.status != "review_deferred" or path not in changed:
+                    current = self._pending_uploads.get(task.id, {})
+                    key = str(path)
+                    if key in original_times and current.get(key) == original_times[key]:
+                        current.pop(key)
+                count_review(status, event)
+                self._record_event(status, event, task)
+
+    async def _scheduled_download(self, task: SyncTaskItem) -> None:
         if task.id in self._running_tasks:
             return
-        with self._execution(task.id):
+        with self._execution(task.id, scheduled=True):
             self._task_meta[task.id] = task
             status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
             self._reset_status(
@@ -758,14 +926,14 @@ class SyncTaskRunner:
                 trigger_source="scheduled_download",
                 defer_run_until_activity=True,
             )
-            if self._check_state_service is not None and status.started_at is not None:
-                await self._check_state_service.mark_started(
-                    task_id=task.id,
-                    trigger_source="scheduled_download",
-                    started_at=status.started_at,
-                )
             cloud_scope = activate_cloud_root_scope(task.cloud_folder_token)
             try:
+                if self._check_state_service is not None and status.started_at is not None:
+                    await self._check_state_service.mark_started(
+                        task_id=task.id,
+                        trigger_source="scheduled_download",
+                        started_at=status.started_at,
+                    )
                 await self._run_additive_reconciliation_if_needed(task, status)
                 await self._run_download(task, status)
                 status.state = status.outcome()
@@ -1050,7 +1218,7 @@ class SyncTaskRunner:
             )
 
     async def _finalize_run_status(
-        self, task: SyncTaskItem, status: SyncTaskStatus
+        self, task: SyncTaskItem, status: SyncTaskStatus, *, advance_sync: bool = True,
     ) -> None:
         if status.runtime:
             status.runtime.begin_phase("finalizing")
@@ -1080,7 +1248,9 @@ class SyncTaskRunner:
                     change_count=change_count,
                     last_error=status.last_error,
                 )
-            if status.state != "cancelled":
+            # The >48h safety pass is due until an actual sync has run.
+            # A successful read-only review or a single-file override cannot consume it.
+            if advance_sync and status.state not in {"cancelled", "failed"}:
                 await self._mark_task_run(task)
             status.current_run_id = None
         finally:
@@ -1353,6 +1523,7 @@ class SyncTaskRunner:
         *,
         allow_deletes: bool = True,
         force_paths: set[str] | None = None,
+        claim: Callable[[Path], bool] | None = None,
     ) -> None:
         runtime = self._resolve_upload_runtime_services()
         with runtime_scope(status.runtime):
@@ -1360,6 +1531,7 @@ class SyncTaskRunner:
                 task=task,
                 status=status,
                 paths=paths,
+                claim=claim,
                 runtime=runtime,
                 allow_deletes=allow_deletes,
                 force_paths=force_paths,
@@ -1458,6 +1630,7 @@ class SyncTaskRunner:
         file_hash: str,
         markdown: str,
         drive_service: DriveService,
+        docx_service: DocxService | None = None,
         force: bool = False,
     ) -> bool:
         """双向同步上传前校验云端是否相对本地基线已变化。"""
@@ -1474,7 +1647,11 @@ class SyncTaskRunner:
         if link.cloud_type not in {"docx", "doc"}:
             return False
 
+        from src.services.docx_revision import parse_revision, read_revision
+
         baseline_mtime = self._cloud_mtime_baseline(link)
+        baseline_revision = parse_revision(link.cloud_revision)
+        live_revision = None
         try:
             cloud_mtime = await self._fetch_linked_cloud_mtime(
                 task=task,
@@ -1482,7 +1659,11 @@ class SyncTaskRunner:
                 link=link,
                 drive_service=drive_service,
             )
-            if not link.local_hash or baseline_mtime <= 0:
+            if baseline_revision and docx_service is not None:
+                live_revision = await read_revision(docx_service, link.cloud_token)
+                if type(live_revision) is not int or live_revision < baseline_revision:
+                    raise IdentityChanged("云文档修订号缺失或早于已确认版本，已保留双方")
+            if not link.local_hash or (baseline_mtime <= 0 and not live_revision):
                 raise RuntimeError("云文档缺少可验证的已同步基线")
             if cloud_mtime is None or cloud_mtime <= 0:
                 raise RuntimeError("云端对象不在已绑定目录或缺少有效更新时间")
@@ -1511,11 +1692,12 @@ class SyncTaskRunner:
             )
             return True
 
-        if cloud_mtime <= baseline_mtime and link.local_hash:
+        same_revision = live_revision == baseline_revision if live_revision else cloud_mtime <= baseline_mtime
+        if same_revision and link.local_hash:
             return False
 
         db_hash = link.local_hash or ""
-        if db_hash and db_hash == file_hash:
+        if db_hash and db_hash == file_hash and not link.publication_pending:
             status.skipped_files += 1
             self._record_event(
                 status,
@@ -1639,6 +1821,8 @@ class SyncTaskRunner:
         has_uploadable_images: bool,
         local_images_repaired: bool,
     ) -> bool:
+        if link.publication_pending:
+            return False
         if resource_signature is None:
             return True
         if (
@@ -1738,10 +1922,20 @@ class SyncTaskRunner:
             return []
         wanted = {self._normalize_local_path_key(path) for path in paths}
         signatures = {}
-        async for local_path, size, mtime, digest in stream_local_signatures(self._link_service, task.id):
-            key = self._normalize_local_path_key(local_path)
-            if key in wanted:
-                signatures[key] = (size, mtime, digest)
+        if len(paths) <= 256 and hasattr(self._link_service, "signatures_for_paths"):
+            records = await self._link_service.signatures_for_paths(
+                task.id, {name for path in paths for name in (str(path), path.as_posix())},
+            )
+            signatures = {
+                self._normalize_local_path_key(path): (size, mtime, digest)
+                for path, size, mtime, digest in records
+            }
+        if wanted - signatures.keys():
+            # Retain normalization for old databases with alternate case/separators.
+            async for local_path, size, mtime, digest in stream_local_signatures(self._link_service, task.id):
+                key = self._normalize_local_path_key(local_path)
+                if key in wanted:
+                    signatures[key] = (size, mtime, digest)
         changed: list[Path] = []
         filtered_count = 0
         eligible = [path for path in paths if not self._should_ignore_path(task, path)
@@ -1750,7 +1944,7 @@ class SyncTaskRunner:
         for path in eligible:
             with runtime_item(str(path)):
                 size, mtime, digest = signatures.get(self._normalize_local_path_key(path), (None, None, None))
-                if size is None or mtime is None:
+                if size is None or mtime is None or mtime == 0:
                     changed.append(path)
                     continue
                 try:
@@ -2066,35 +2260,64 @@ class SyncTaskRunner:
         if not root.is_dir():
             raise FileNotFoundError("同步目录暂不可用")
 
+        generation = self._scan_generation.get(task.id, 0)
         linked_paths = {
-            self._normalize_local_path_key(local_path): digest
-            async for local_path, _, _, digest in stream_local_signatures(self._link_service, task.id)
+            self._normalize_local_path_key(local_path): (size, mtime, digest)
+            async for local_path, size, mtime, digest in stream_local_signatures(self._link_service, task.id)
         }
 
-        def _collect_candidates() -> list[Path]:
+        def _collect_candidates() -> tuple[list[Path], list[tuple[Path, str]]]:
             candidates: list[Path] = []
+            changed_stats = []
+            same_stats = []
             for path in self._iter_local_files(task):
                 discover_items(phase="scanning_local")
                 if path.suffix.lower() == ".md" and not self._should_upload_markdown_doc(task_for_path(task, path)):
                     continue
                 try:
-                    if path.stat().st_size == 0:
-                        continue
+                    stat = path.stat()
                 except OSError:
-                    pass
-                path_key = os.path.normcase(os.path.normpath(str(path)))
-                baseline = linked_paths.get(path_key)
-                try:
-                    if path_key not in linked_paths or (baseline and fingerprint(path) != baseline):
-                        candidates.append(path)
-                except (OSError, LocalChangeError):
                     candidates.append(path)
-            return candidates
+                    continue
+                if stat.st_size == 0:
+                    continue
+                link = linked_paths.get(self._normalize_local_path_key(path))
+                if link is None:
+                    candidates.append(path)
+                    continue
+                size, mtime, digest = link
+                if digest and mtime == 0:
+                    # A manual local decision has no acknowledged local time.
+                    # Dispatch even if only its attachments need publication.
+                    candidates.append(path)
+                elif digest:
+                    queue = same_stats if size == stat.st_size and mtime == stat.st_mtime else changed_stats
+                    queue.append((path, digest, stat.st_size))
 
-        # 大目录遍历是阻塞 I/O，放到工作线程避免拖住 API 和桌面窗口渲染。
-        candidates = await asyncio.to_thread(_collect_candidates)
+            # Metadata orders work. Only live hashes decide whether a bound file changed.
+            deferred = []
+            remaining = STARTUP_HASH_BYTES
+            count = 0
+            for path, digest, size in changed_stats + same_stats:
+                if count >= STARTUP_HASH_FILES or size > remaining:
+                    deferred.append((path, digest))
+                    continue
+                remaining -= size
+                count += 1
+                if self._startup_changed(path, digest):
+                    candidates.append(path)
+            return candidates, deferred
+
+        candidates, deferred = await asyncio.to_thread(_collect_candidates)
         if not root.is_dir():
             raise FileNotFoundError("扫描期间同步目录已离线")
+        if generation != self._scan_generation.get(task.id, 0):
+            return 0
+        if deferred:
+            previous = self._startup_audits.get(task.id)
+            if previous:
+                previous.cancel()
+            self._startup_audits[task.id] = asyncio.create_task(self._verify_startup_tail(task, deferred))
         for path in candidates:
             # 冷启动扫描和托盘事件可能交错，已重放的编辑保留原静默期。
             self._pending_uploads.setdefault(task.id, {}).setdefault(str(path), 0.0)
@@ -2104,6 +2327,55 @@ class SyncTaskRunner:
                 "初始扫描发现 {} 个未同步或变化的本地文件: task_id={}", queued, task.id
             )
         return queued
+
+    @staticmethod
+    def _startup_changed(path: Path, digest: str) -> bool:
+        try:
+            return fingerprint(path) != digest
+        except (OSError, LocalChangeError):
+            return True
+
+    def _invalidate_startup_scan(self, task_id: str) -> None:
+        self._initial_upload_scanned.discard(task_id)
+        self._scan_generation[task_id] = self._scan_generation.get(task_id, 0) + 1
+        audit = self._startup_audits.pop(task_id, None)
+        if audit and audit is not asyncio.current_task():
+            audit.cancel()
+
+    async def _verify_startup_tail(
+        self, task: SyncTaskItem, work: list[tuple[Path, str]]
+    ) -> None:
+        """Hash the entire tail off the event loop. This worker can enqueue, never transfer."""
+        root = Path(task.local_path)
+        job = asyncio.current_task()
+
+        def verify(batch: list[tuple[Path, str]]) -> list[Path]:
+            changed = []
+            for path, digest in batch:
+                if not path.resolve().is_relative_to(root.resolve()):
+                    continue
+                if self._startup_changed(path, digest):
+                    changed.append(path)
+            return changed
+
+        try:
+            for i in range(0, len(work), 32):
+                async with self._audit_slot:
+                    changed = await asyncio.to_thread(verify, work[i:i+32])
+                if self._startup_audits.get(task.id) is not job:
+                    return
+                if not root.is_dir():
+                    self._invalidate_startup_scan(task.id)
+                    return
+                for path in changed:
+                    self._pending_uploads.setdefault(task.id, {}).setdefault(str(path), 0.0)
+        except Exception:
+            if self._startup_audits.get(task.id) is job:
+                self._invalidate_startup_scan(task.id)
+            logger.exception("后台核验中断，下轮重新扫描: task_id={}", task.id)
+        finally:
+            if self._startup_audits.get(task.id) is job:
+                self._startup_audits.pop(task.id)
 
     def _should_ignore_path(self, task: SyncTaskItem, path: Path) -> bool:
         from src.core.paths import data_dir
@@ -2222,7 +2494,7 @@ class SyncTaskRunner:
         watcher = self._watchers.pop(task_id, None)
         if watcher:
             watcher.stop()
-        self._initial_upload_scanned.discard(task_id)
+        self._invalidate_startup_scan(task_id)
 
     def _silence_path(
         self,
@@ -2273,7 +2545,7 @@ class SyncTaskRunner:
             event.event_type in {"created", "deleted", "moved"}
             and (path == root or Path(event.src_path) == root)
         ):
-            self._initial_upload_scanned.discard(task.id)
+            self._invalidate_startup_scan(task.id)
             return
         status = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
         if event.event_type == "moved" and event.dest_path:
@@ -2311,7 +2583,7 @@ class SyncTaskRunner:
                     self.queue_local_change(task.id, path, changed_at=event.timestamp)
                 return
             if not root.is_dir():
-                self._initial_upload_scanned.discard(task.id)
+                self._invalidate_startup_scan(task.id)
                 return
             if path.exists():
                 return
@@ -2551,9 +2823,19 @@ class SyncTaskRunner:
         updated_at: float | None = None,
         create_local_dirs: bool = True,
     ) -> None:
+        folders = list(folders)
+        blocked = reserve_ambiguous_folders(Path(task.local_path), folders)
+        status = self._statuses.get(task.id)
+        if status is not None:
+            for directory in blocked:
+                status.total_files += 1
+                self._record_event(status, SyncFileEvent(
+                    path=str(directory), status="identity_review",
+                    message="目录存在多个直接入口，已保护该目录及其子项",
+                ), task)
         for node, relative_dir in folders:
             local_path = Path(task.local_path) / relative_dir
-            if self._should_ignore_path(task, local_path):
+            if already_reviewed(local_path) or local_path in blocked or self._should_ignore_path(task, local_path):
                 continue
             if not create_local_dirs or not path_supports_direction(task, local_path, "download"):
                 # Upload preflight cannot establish ownership by matching a folder title.

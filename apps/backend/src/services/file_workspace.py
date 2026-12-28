@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import stat
@@ -42,6 +43,7 @@ class Selection(BaseModel):
 class FileRow(Selection):
     kind: str
     review_pending: bool = False
+    review_result: str | None = None
     via_shortcut: bool = False
     pair_role: str | None = None
 
@@ -119,11 +121,12 @@ class FileWorkspace:
         if task.account_id != (current_account_id() or LEGACY_ACCOUNT_ID):
             raise WorkspaceError("请重新选择当前账号的任务")
 
-    def row(self, link: SyncLinkItem) -> FileRow | None:
+    def _visible(self, link: SyncLinkItem) -> str | None:
         if (
             link.account_id != self.task.account_id
             or link.task_id != self.task.id
-            or link.cloud_type not in {"file", "doc", "docx"}
+            or link.cloud_type == "folder"
+            or ".." in Path(link.local_path).parts
             or not link.cloud_token
         ):
             return None
@@ -140,7 +143,14 @@ class FileWorkspace:
             for target in {path, natural_path(path, link.cloud_type, link.cloud_name)}
         ):
             return None
-        relative = path.relative_to(self.root).as_posix()
+        return path.relative_to(self.root).as_posix()
+
+    def row(self, link: SyncLinkItem) -> FileRow | None:
+        if link.cloud_type not in {"file", "doc", "docx"}:
+            return None
+        relative = self._visible(link)
+        if not relative:
+            return None
         identity = "\0".join(
             [
                 self.task.account_id,
@@ -164,27 +174,64 @@ class FileWorkspace:
             binding=hashlib.sha256(identity.encode()).hexdigest(),
             kind=link.cloud_type,
             review_pending=link.review_pending,
+            review_result=link.review_result if link.review_pending else None,
             via_shortcut=link.via_shortcut,
             pair_role=link.pair_role,
         )
 
-    async def search(self, query: str, offset: int, limit: int, *, pending: bool = False) -> dict:
+    def _review_lists(self, pending: list[SyncLinkItem], shared: list[SyncLinkItem]):
+        rows = [row for link in pending if (row := self.row(link))]
+        groups: dict[tuple[str, str], list[str]] = {}
+        for link in shared:
+            if relative := self._visible(link):
+                groups.setdefault((link.cloud_token, link.cloud_type), []).append(relative)
+        visible_groups = [
+            {"kind": kind, "paths": paths}
+            for (_, kind), paths in groups.items() if len(paths) > 1
+        ]
+        counts = dict(waiting=0, review_required=0, identity_review=0, failed=0)
+        for row in rows:
+            counts[row.review_result if row.review_result in counts else "waiting"] += 1
+        return rows, visible_groups, {**counts, "shared": len(visible_groups)}
+
+    async def search(
+        self, query: str, offset: int, limit: int, *, pending: bool = False, review: str = "",
+    ) -> dict:
+        if hasattr(self.links, "shared_bindings"):
+            claims = await self.links.pending_reviews(self.task.id)
+            duplicates = await self.links.shared_bindings(self.task.id)
+        else:
+            duplicates = [item async for item in stream_task_links(self.links, self.task.id)]
+            claims = [item for item in duplicates if item.review_pending]
+        waiting, shared, counts = await asyncio.to_thread(self._review_lists, claims, duplicates)
+        query = query.casefold()
+        if review == "shared":
+            # A group has no selection/binding and cannot be passed to a write API.
+            matched = [g for g in shared if any(query in path.casefold() for path in g["paths"])]
+            return {
+                "reviews": counts, "items": [], "groups": matched[offset:offset+limit],
+                "has_more": len(matched) > offset + limit,
+            }
+        if pending or review:
+            matches = [
+                row for row in waiting if query in row.path.casefold()
+                and (not review or review == (row.review_result or "waiting"))
+            ]
+            return {"reviews": counts, "items": matches[offset:offset+limit], "has_more": len(matches)>offset+limit}
         rows = []
         index = 0
         async for link in stream_task_links(self.links, self.task.id):
-            if pending and not link.review_pending:
-                continue
-            if query.casefold() not in link.local_path.casefold():
+            if query not in link.local_path.casefold():
                 continue
             row = self.row(link)
-            if not row or query.casefold() not in row.path.casefold():
+            if not row or query not in row.path.casefold():
                 continue
             if index >= offset:
                 if len(rows) == limit:
-                    return {"items": rows, "has_more": True}
+                    return {"reviews": counts, "items": rows, "has_more": True}
                 rows.append(row)
             index += 1
-        return {"items": rows, "has_more": False}
+        return {"reviews": counts, "items": rows, "has_more": False}
 
     async def resolve(self, relative: str, binding: str) -> BoundFile:
         path = checked_path(self.root, relative)
@@ -198,29 +245,57 @@ class FileWorkspace:
         parent, _ = await self.member(drive, bound)
         return parent
 
-    async def member(self, drive: DriveService, bound: BoundFile) -> tuple[str, DriveFile]:
+    async def member(
+        self, drive: DriveService, bound: BoundFile, *, initial_cache: dict[str, list[DriveFile]] | None = None,
+    ) -> tuple[str, DriveFile]:
         """Rewalk from the allowed root. A stale link alone cannot authorize writes."""
         from src.services.path_sanitizer import sanitize_filename
 
         if bound.link.via_shortcut:
             raise IdentityChanged("快捷方式只允许读取，不能更新或删除其指向的对象")
-        parent = self.task.cloud_folder_token
-        for name in bound.relative.split("/")[:-1]:
-            matches = [
-                item.token
-                for item in await cloud_children(drive, parent)
-                if item.type == "folder" and not item.shortcut_info
-                and (not item.parent_token or item.parent_token == parent)
-                and sanitize_filename(item.name) == name
-            ]
-            if len(matches) != 1:
-                raise IdentityChanged("无法唯一确认云端所在目录，请重新同步")
-            parent = matches[0]
+        async def children(token: str) -> list[DriveFile]:
+            # Only a review's preliminary read may reuse a page. Every commit
+            # rewalks the complete hierarchy without this cache.
+            if initial_cache is not None and token in initial_cache:
+                return initial_cache[token]
+            entries = await cloud_children(drive, token)
+            if initial_cache is not None and len(initial_cache) < 32:
+                initial_cache[token] = entries
+            return entries
+
+        ancestors: dict[str, Path] = {}
+
+        async def walk(parts: tuple[str, ...], *, primary: bool = False) -> str | None:
+            parent = self.task.cloud_folder_token
+            seen = {parent}
+            for index, name in enumerate(parts):
+                entries = await children(parent)
+                matches = [
+                    item.token for item in entries
+                    if item.type == "folder" and not item.shortcut_info
+                    and (not item.parent_token or item.parent_token == parent)
+                    and sanitize_filename(item.name) == name
+                ]
+                if not matches:
+                    return None
+                if len(matches) != 1 or matches[0] in seen or sum(
+                    item.token == matches[0] and not item.shortcut_info for item in entries
+                ) != 1:
+                    raise IdentityChanged("无法唯一确认云端所在目录，请重新同步")
+                parent = matches[0]
+                seen.add(parent)
+                if primary:
+                    ancestors[parent] = self.root.joinpath(*parts[:index+1])
+            return parent
+
+        parent = await walk(Path(bound.relative).parts[:-1], primary=True)
+        if not parent:
+            raise IdentityChanged("无法唯一确认云端所在目录，请重新同步")
         if bound.link.cloud_parent_token and parent != bound.link.cloud_parent_token:
             raise IdentityChanged("映射的云端父目录已改变，请重新同步")
         from src.services.markdown_identity import natural_path
 
-        members = await cloud_children(drive, parent)
+        members = await children(parent)
         direct = [item for item in members if item.token == bound.link.cloud_token]
         if len(direct) != 1:
             raise IdentityChanged("对象在完整目录中缺失或不唯一，保留原映射")
@@ -242,7 +317,22 @@ class FileWorkspace:
         if bound.link.cloud_type in {"file", "doc", "docx"} and hasattr(self.links, "object_bindings"):
             from src.services.markdown_identity import owner_candidates
 
-            claims = await self.links.object_bindings(self.task.id, bound.link.cloud_token)
+            if ancestors and hasattr(self.links, "bindings_for_objects"):
+                rows = await self.links.bindings_for_objects(
+                    self.task.id, {*ancestors, bound.link.cloud_token},
+                )
+                claims = [row for row in rows if row.cloud_token == bound.link.cloud_token]
+                for link in rows:
+                    folder = Path(link.local_path)
+                    if (link.cloud_type != "folder" or link.cloud_token not in ancestors
+                            or folder == ancestors[link.cloud_token]):
+                        continue
+                    if not folder.is_relative_to(self.root) or ".." in folder.parts:
+                        raise IdentityChanged("原始目录已不属于本任务，保留原映射")
+                    if await walk(folder.relative_to(self.root).parts) == link.cloud_token:
+                        raise IdentityChanged("上级目录存在多个直接入口，保留所有映射")
+            else:
+                claims = await self.links.object_bindings(self.task.id, bound.link.cloud_token)
             if len(claims) > 1:
                 target = natural_path(bound.path, bound.link.cloud_type, found[0].name)
                 candidates = owner_candidates(
@@ -251,6 +341,22 @@ class FileWorkspace:
                 )
                 if len(candidates) != 1 or Path(candidates[0].local_path) != bound.path:
                     raise IdentityChanged("云端对象存在多个本地映射，当前路径不能唯一确认")
+                # Two paths may rejoin under a duplicated ancestor. Recheck
+                # other claimed branches from the root, ignoring actual shortcuts.
+                for folder in {
+                    Path(link.local_path).parent for link in claims
+                    if link.cloud_type == bound.link.cloud_type
+                } - {bound.path.parent}:
+                    if not folder.is_relative_to(self.root) or ".." in folder.parts:
+                        raise IdentityChanged("历史路径不在任务目录下，保留原映射")
+                    alternative = await walk(folder.relative_to(self.root).parts)
+                    if alternative and (
+                        alternative == parent or any(
+                            entry.token == bound.link.cloud_token and not entry.shortcut_info
+                            for entry in await children(alternative)
+                        )
+                    ):
+                        raise IdentityChanged("同一云端对象存在多个直接入口，保留所有映射")
         return parent, found[0]
 
     def project_resources(self, staged: Path, local: Path, *, inspect_only: bool = False):

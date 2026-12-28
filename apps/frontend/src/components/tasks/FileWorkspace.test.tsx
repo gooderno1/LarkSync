@@ -158,3 +158,49 @@ it.each([
     expect(calls).toEqual(["preview",action]);
   }
 });
+
+it("按核对进度筛选，多路径关系只能查看", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (path: string, options: RequestInit) => {
+    expect(new Headers(options.headers).get("X-LarkSync-Account-ID")).toBe("account");
+    expect(options.method || "GET").toBe("GET");
+    calls.push(path);
+    const shared = path.includes("review=shared");
+    const result = {
+      reviews: {waiting: 8, review_required: 3, identity_review: 2, failed: 1, shared: 1},
+      items: shared ? [] : [{ path:"old.md", kind:"docx", review_pending:true, binding, review_result:"review_required" }],
+      groups: shared ? [{kind:"sheet", paths:["direct.xlsx","alias.xlsx"]}] : [], has_more:false,
+    };
+    return new Response(JSON.stringify(result));
+  });
+  render(<QueryClientProvider client={new QueryClient()}><FileWorkspace accountId="account" taskId="task" onClose={vi.fn()} /></QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button",{name:"内容待核对 3"}));
+  await waitFor(() => expect(calls.some(url=>url.includes("review=review_required"))).toBe(true));
+  fireEvent.click(await screen.findByRole("button",{name:"多路径 1 组"}));
+  expect(await screen.findByText("direct.xlsx")).toBeTruthy();
+  expect(screen.getByText("alias.xlsx")).toBeTruthy();
+  expect(screen.queryByRole("button",{name:"版本历史"})).toBeNull();
+  expect(screen.queryByRole("button",{name:"核对旧映射"})).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"全部文件"}));
+  expect(await screen.findByText("old.md")).toBeTruthy();
+});
+
+
+it("内嵌表格只有预览时不把相同摘要当作可采用的证据", async () => {
+  vi.stubGlobal("fetch", async (url: string) => {
+    const result = url.endsWith("/review") ? {
+      current_hash: before, selected_hash: before, resources: 0, resources_match: true,
+      proof: binding, can_download: false, can_upload: false, projection_warning: "内嵌表格仅有预览",
+    } : url.endsWith("/versions") ? {remote:[],local:[],can_restore:false} :
+      {items:[{path:"preview.md",kind:"docx",binding,review_pending:true}]};
+    return new Response(JSON.stringify(result));
+  });
+  render(<QueryClientProvider client={new QueryClient()}><FileWorkspace accountId="account" taskId="task" onClose={vi.fn()} /></QueryClientProvider>);
+  fireEvent.click(await screen.findByText("preview.md"));
+  fireEvent.click(await screen.findByRole("button",{name:"核对旧映射"}));
+  await screen.findByText(/内嵌表格仅有预览/);
+  expect(screen.queryByText("确认一致")).toBeNull();
+  expect(screen.queryByText("以本地为准")).toBeNull();
+  expect(screen.queryByText("采用飞书内容")).toBeNull();
+  expect(screen.getByText("另存对照稿")).toBeTruthy();
+});

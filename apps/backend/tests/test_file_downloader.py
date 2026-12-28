@@ -111,3 +111,18 @@ async def test_matches_file_stops_reading_oversized_remote_content():
     assert not await downloader.matches_file("token", expected_hash="hash", expected_size=18_770)
     assert stream.chunks_read == 1
     assert stream.closed
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("versions","expected"),[(["3","3"],True),(["4"],False),(["3","4"],False),([None],False)])
+async def test_recheck_current_upload_version_around_stream(versions,expected):
+    from unittest.mock import AsyncMock
+
+    client = StreamingClient(b"same")
+    client.request_with_retry=AsyncMock(side_effect=[
+        httpx.Response(200,json={"code":0,"data":{"items":[{"version":v,"edit_time":"1700000000","type":1}]}})
+        for v in versions
+    ])
+    reader=FileDownloader(client=client)
+    assert await reader.matches_file("asset",expected_version="3",expected_size=4,expected_hash=hashlib.sha256(b"same").hexdigest()) is expected
+    assert client.request_with_retry.await_count == len(versions)
+    assert client.closed == (len(versions)==2)

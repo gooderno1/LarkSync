@@ -238,6 +238,10 @@ class SyncPathUploadService:
             use_local=force and status.trigger_source == "conflict_resolution",
             **({"remote_name":member.name,"before_commit":recheck} if link else {}),
         )
+        from src.services.file_downloader import PUBLISHED_FILE
+
+        if result.file_hash != file_hash or not result.file_token:
+            raise RuntimeError("上传回读与源快照不一致，未确认云端版本")
         synced_at = time.time()
         await self._link_service.upsert_link(
             local_path=str(path),
@@ -249,7 +253,7 @@ class SyncPathUploadService:
             local_hash=file_hash,
             local_size=file_size,
             local_mtime=file_mtime,
-            cloud_revision=result.version or self._build_cloud_revision(result.file_token, synced_at),
+            cloud_revision=PUBLISHED_FILE + (result.version or ""),
             cloud_name=member.name if link else path.name,
             cloud_mtime=0.0,  # Local completion time is not a server watermark.
         )

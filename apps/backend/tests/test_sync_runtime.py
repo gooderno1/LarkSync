@@ -169,6 +169,9 @@ async def test_scheduled_initial_scan_is_visible_but_empty_check_preserves_previ
         assert snapshot.execution_id != previous.execution_id
     async def no_deletes(*args):
         return False
+    async def no_reviews(*args):
+        return []
+    monkeypatch.setattr(runner._link_service, "pending_reviews", no_reviews)
     monkeypatch.setattr(runner, "_scan_for_unlinked_files", scan)
     monkeypatch.setattr(runner, "_has_pending_tombstones", no_deletes)
     await runner.run_scheduled_upload(task)

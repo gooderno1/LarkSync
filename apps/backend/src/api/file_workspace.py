@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, nullcontext
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.api import sync_tasks as sync
+from src.services.sync_download_orchestration_service import close_download_services
 from src.services.collaboration import Action as CollaborationAction
 from src.services.collaboration import Collaboration, CollaborationReport
 from src.services.docx_service import DocxService
@@ -99,9 +100,10 @@ async def search(
     offset: int = Query(0, ge=0),
     limit: int = Query(30, ge=1, le=100),
     pending: bool = Query(False),
+    review: Literal["", "waiting", "review_required", "identity_review", "failed", "shared"] = Query(""),
 ):
     async with workspace(task_id) as ws:
-        return await ws.search(q, offset, limit, pending=pending)
+        return await ws.search(q, offset, limit, pending=pending, review=review)
 
 
 @router.post("/versions")
@@ -166,6 +168,8 @@ async def review_document(task_id: str, req: LegacyRequest) -> Review:
                 bound,
                 mapping,
                 action=req.action,
+                manual=True,
+                drive=runtime.drive_service,
                 proof=req.proof,
                 mtime=mtime,
                 cloud_name=member.name,
@@ -176,8 +180,7 @@ async def review_document(task_id: str, req: LegacyRequest) -> Review:
                 sync.runner.queue_local_change(task_id, bound.path)
             return report
         finally:
-            for service in runtime.owned_services:
-                await service.close()
+            await close_download_services(runtime)
 
 
 class ProofRequest(Selection):
@@ -254,5 +257,4 @@ async def collaborate(task_id: str, req: CollaborationRequest) -> CollaborationR
             return await service.inspect(bound, action=req.action, proof=req.proof)
         finally:
             await imports.close()
-            for service in runtime.owned_services:
-                await service.close()
+            await close_download_services(runtime)

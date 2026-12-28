@@ -98,7 +98,7 @@ class SyncMarkdownCloudDocService:
         link = SyncLinkItem(
             local_path=str(path), cloud_token=created_doc.token, cloud_type="docx",
             task_id=task.id, updated_at=cloud_mtime, cloud_parent_token=parent_token,
-            cloud_mtime=cloud_mtime,
+            cloud_mtime=cloud_mtime if created_doc.modified_time and created_doc.modified_time.isdecimal() else 0.0,
         )
         record_event(
             status,

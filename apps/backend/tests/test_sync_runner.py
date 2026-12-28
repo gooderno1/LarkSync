@@ -24,7 +24,6 @@ from src.services.sync_runner import (
 )
 from src.services.sync_event_store import SyncEventStore
 from src.services.sync_runner_state import SyncFileEvent
-from src.services.sync_runtime import SyncRuntime, runtime_scope
 from src.services.sync_task_service import SyncTaskItem
 from src.services.watcher import FileChangeEvent
 
@@ -2522,7 +2521,8 @@ async def test_run_scheduled_upload_waits_until_file_is_quiet(
     runner._initial_upload_scanned.add(task.id)
     uploads: list[list[str]] = []
 
-    async def _capture_upload_paths(task_arg, status_arg, paths):
+    async def _capture_upload_paths(task_arg, status_arg, paths, *, claim):
+        assert all(claim(path) for path in paths)
         uploads.append([str(item) for item in paths])
 
     async def _no_pending_tombstones(task_id: str) -> bool:
@@ -2575,7 +2575,8 @@ async def test_run_scheduled_upload_clears_current_run_id_after_finish(
     runner.queue_local_change(task.id, path, changed_at=100.0)
     runner._initial_upload_scanned.add(task.id)
 
-    async def _capture_upload_paths(task_arg, status_arg, paths):
+    async def _capture_upload_paths(task_arg, status_arg, paths, *, claim):
+        assert all(claim(path) for path in paths)
         return None
 
     async def _no_pending_tombstones(task_id: str) -> bool:
@@ -2646,7 +2647,8 @@ async def test_scheduled_upload_filters_paths_with_unchanged_local_signature(
     runner._initial_upload_scanned.add(task.id)
     uploads: list[list[str]] = []
 
-    async def _capture_upload_paths(task_arg, status_arg, paths):
+    async def _capture_upload_paths(task_arg, status_arg, paths, *, claim):
+        assert all(claim(path) for path in paths)
         uploads.append([str(item) for item in paths])
 
     async def _no_pending_tombstones(task_id: str) -> bool:
@@ -3323,6 +3325,12 @@ async def test_process_pending_deletes_records_delete_failed_when_drive_delete_m
     assert tombstone_service.pending[0]["expire_at"] > time.time()
 
 
+class ConfirmedDeleteDocs(FakeDocxService):
+    async def read_revision(self, document_id):
+        assert document_id in {"doc-to-delete", "doc-main-token", "doc-deleted"}
+        return 7
+
+
 @pytest.mark.asyncio
 async def test_process_pending_deletes_passes_cloud_type_to_drive_delete(
     tmp_path: Path,
@@ -3346,7 +3354,7 @@ async def test_process_pending_deletes_passes_cloud_type_to_drive_delete(
 
     class DriveWithDelete(FakeDriveService):
         async def list_files(self, folder_token, **kwargs):
-            return DriveFileList(files=[DriveFile(token="doc-to-delete",type="docx",name="gone")])
+            return DriveFileList(files=[DriveFile(token="doc-to-delete",type="docx",name="gone",modified_time="100")])
 
         def __init__(self) -> None:
             super().__init__(DriveNode(token="root", name="root", type="folder"))
@@ -3357,9 +3365,11 @@ async def test_process_pending_deletes_passes_cloud_type_to_drive_delete(
 
     drive = DriveWithDelete()
     runner = SyncTaskRunner(
+        docx_service=ConfirmedDeleteDocs(),
         tombstone_service=tombstone_service,
         link_service=FakeLinkService([SyncLinkItem(
             str(tmp_path / "gone.md"), "doc-to-delete", "docx", "task-del-ok", 1, local_hash="old",
+            cloud_revision="baseline|r=7", cloud_mtime=100,
         )]),
     )
     task = SyncTaskItem(
@@ -3542,7 +3552,7 @@ async def test_process_pending_deletes_retains_md_mirror_copy(
             if folder_token == "root-token":
                 return DriveFileList(
                     files=[
-                        DriveFile(token="doc-main-token",name="doc",type="docx"),
+                        DriveFile(token="doc-main-token", name="doc", type="docx", modified_time="100"),
                         DriveFile(
                             token="mirror-root-token",
                             name="_LarkSync_MD_Mirror",
@@ -3571,9 +3581,11 @@ async def test_process_pending_deletes_retains_md_mirror_copy(
 
     drive = DriveWithMirror()
     runner = SyncTaskRunner(
+        docx_service=ConfirmedDeleteDocs(),
         tombstone_service=tombstone_service,
         link_service=FakeLinkService([SyncLinkItem(
             str(tmp_path / "doc.md"), "doc-main-token", "docx", "task-del-md-mirror", 1, local_hash="old",
+            cloud_revision="baseline|r=7", cloud_mtime=100,
         )]),
     )
     task = SyncTaskItem(
@@ -3626,7 +3638,7 @@ async def test_process_pending_deletes_handles_cloud_already_deleted_as_success(
 
     class DriveAlreadyDeleted(FakeDriveService):
         async def list_files(self, folder_token, **kwargs):
-            return DriveFileList(files=[DriveFile(token="doc-deleted",name="gone",type="docx")])
+            return DriveFileList(files=[DriveFile(token="doc-deleted", name="gone", type="docx", modified_time="100")])
 
         def __init__(self) -> None:
             super().__init__(DriveNode(token="root", name="root", type="folder"))
@@ -3637,9 +3649,11 @@ async def test_process_pending_deletes_handles_cloud_already_deleted_as_success(
             )
 
     runner = SyncTaskRunner(
+        docx_service=ConfirmedDeleteDocs(),
         tombstone_service=tombstone_service,
         link_service=FakeLinkService([SyncLinkItem(
             str(tmp_path / "gone.md"), "doc-deleted", "docx", "task-del-idem", 1, local_hash="old",
+            cloud_revision="baseline|r=7", cloud_mtime=100,
         )]),
     )
     task = SyncTaskItem(
