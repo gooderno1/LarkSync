@@ -18,6 +18,7 @@ from src.services.file_versions import Comparison, compare_files
 from src.services.file_workspace import (
     BoundFile,
     FileWorkspace,
+    IdentityChanged,
     WorkspaceError,
     checked_path,
 )
@@ -118,6 +119,7 @@ class LegacyDocuments:
         proof: str | None = None,
         mtime: float = 0,
         cloud_name: str | None = None,
+        cloud_parent: str | None = None,
         check_member: Callable[[], Awaitable[None]] | None = None,
     ) -> Review:
         link = bound.link
@@ -128,7 +130,7 @@ class LegacyDocuments:
         if not revision:
             raise WorkspaceError("无法核对在线文档修订号，保留旧映射")
         with tempfile.TemporaryDirectory(prefix="larksync-check-") as name:
-            sandbox = Path(name)
+            sandbox = Path(name) / "projection"
             projected = sandbox / bound.relative
             projected.parent.mkdir(parents=True, exist_ok=True)
             mapped = {
@@ -137,16 +139,35 @@ class LegacyDocuments:
                 if v.is_relative_to(self.ws.root)
             }
             blocks = await self.docs.list_blocks(token)
-            with self.ws.project_resources(projected.parent, bound.path.parent):
+            # Preview, verification and archival are scratch reads. Installing a
+            # projection still has to pass independent checks for every destination.
+            with self.ws.project_resources(projected.parent, bound.path.parent, inspect_only=True):
                 text = await self.transcoder.to_markdown(
                     token, blocks, base_dir=projected.parent, link_map=mapped
                 )
+            async def external_files(subdir: str) -> dict[str, tuple[str, str]]:
+                from src.services.docx_parser import BLOCK_TYPE_FILE
+
+                if not any(block.get("block_type") == BLOCK_TYPE_FILE for block in blocks):
+                    return {}
+                scratch = Path(name) / subdir
+                with self.ws.project_resources(scratch, self.ws.root, inspect_only=True):
+                    return await self.transcoder.check_mapped_attachments(
+                        blocks, link_map, self.ws.root, scratch,
+                    )
+
+            def external_hashes(items: dict[str, tuple[str, str]]) -> dict[str, str | None]:
+                return {rel: fingerprint(checked_path(self.ws.root, rel)) for rel in items}
+
+            external = await external_files("linked")
+            observed = await asyncio.to_thread(external_hashes, external)
+            external_match = all(observed[rel] == digest for rel, (_, digest) in external.items())
             if not text.strip():
                 raise WorkspaceError("在线文档转换为空，已保留当前文件和映射")
             FileWriter.write_markdown(projected, text, mtime or 1)
             before = await self.ws.resolve(bound.relative, bound.binding)
             if not before.link.review_pending:
-                raise WorkspaceError("这份旧映射已经核对，请刷新列表")
+                raise IdentityChanged("这份旧映射已经核对，请刷新列表")
             comparison = await asyncio.to_thread(compare_files, bound.path, projected)
             resources = await asyncio.to_thread(resource_manifest, projected.parent, projected)
             current = await asyncio.to_thread(local_resources, bound.path, resources)
@@ -158,6 +179,8 @@ class LegacyDocuments:
                     comparison.selected_hash,
                     resources,
                     current,
+                    external,
+                    observed,
                 ],
                 sort_keys=True,
             )
@@ -165,14 +188,14 @@ class LegacyDocuments:
             report = Review(
                 **comparison.model_dump(),
                 proof=stamp,
-                resources_match=resources == current,
-                resources=len(resources),
+                resources_match=resources == current and external_match,
+                resources=len(resources) + len(external),
                 can_upload=bool(comparison.current_size and direction_allowed(self.ws.task, link, "upload")),
-                can_download=direction_allowed(self.ws.task, link, "download")
+                can_download=external_match and direction_allowed(self.ws.task, link, "download")
                 and all(allows_resource_download(bound.path.parent / rel, self.ws.task) for rel in resources),
             )
             if revision != await read_revision(self.docs, token):
-                raise WorkspaceError("核对期间云文档已变化，请重新预览")
+                raise IdentityChanged("核对期间云文档已变化，请重新预览")
             if action is None:
                 return report
             if action != "verify" and proof != stamp:
@@ -199,6 +222,8 @@ class LegacyDocuments:
                 report.current_hash != report.selected_hash or not report.resources_match
             ):
                 return report
+            if external and await external_files("linked-confirm") != external:
+                raise IdentityChanged("核对期间关联附件已更新，保留双方")
             if check_member is not None:
                 await check_member()
             latest = await self.ws.resolve(bound.relative, bound.binding)
@@ -207,8 +232,9 @@ class LegacyDocuments:
                 or revision != await read_revision(self.docs, token)
                 or await asyncio.to_thread(fingerprint, bound.path) != report.current_hash
                 or await asyncio.to_thread(local_resources, bound.path, resources) != current
+                or await asyncio.to_thread(external_hashes, external) != observed
             ):
-                raise WorkspaceError("提交前内容或映射已变化，保留现状")
+                raise IdentityChanged("提交前内容或映射已变化，保留现状")
             if action == "cloud":
                 _, size, modified = await asyncio.to_thread(
                     install_projection,
@@ -226,7 +252,7 @@ class LegacyDocuments:
             else:
                 digest, size, modified = await asyncio.to_thread(signature, bound.path)
                 if digest != report.selected_hash:
-                    raise WorkspaceError("本地已变化，未确认旧映射")
+                    raise IdentityChanged("本地已变化，未确认旧映射")
             from src.services.sync_runner import SyncTaskRunner
 
             confirmed_revision = stamp_revision(link.cloud_revision, revision)
@@ -238,12 +264,21 @@ class LegacyDocuments:
                         SyncTaskRunner._calculate_local_resource_signature, text, bound.path.parent
                     )
                 )
+            # Hash calculation itself may overlap a user save. Never baseline
+            # the changed resource under the previous projection's revision.
+            if action == "verify" and (
+                await asyncio.to_thread(local_resources, bound.path, resources) != current
+                or await asyncio.to_thread(external_hashes, external) != observed
+                or await asyncio.to_thread(fingerprint, bound.path) != report.current_hash
+                or revision != await read_revision(self.docs, token)
+            ):
+                raise IdentityChanged("生成基线时正文、附件或修订号已变化，保留原映射")
             await self.ws.links.upsert_link(
                 local_path=str(bound.path),
                 task_id=self.ws.task.id,
                 cloud_token=token,
                 cloud_type=link.cloud_type,
-                cloud_parent_token=link.cloud_parent_token,
+                cloud_parent_token=cloud_parent or link.cloud_parent_token,
                 cloud_name=cloud_name,
                 cloud_mtime=mtime,
                 local_hash=report.selected_hash,
@@ -251,6 +286,7 @@ class LegacyDocuments:
                 local_mtime=modified,
                 cloud_revision=confirmed_revision,
                 review_pending=False,
+                expected_pending=bound.link,
                 local_resource_signature=resource_signature,
                 resource_sync_revision="" if action == "local" else confirmed_revision,
             )

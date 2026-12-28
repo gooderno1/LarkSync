@@ -124,6 +124,8 @@ class SyncTaskStatusResponse(BaseModel):
     downloaded_files: int = 0
     deleted_files: int = 0
     conflict_files: int = 0
+    review_files: int = 0
+    protected_files: int = 0
     delete_pending_files: int = 0
     delete_failed_files: int = 0
     last_error: str | None = None
@@ -146,6 +148,8 @@ class SyncTaskStatusResponse(BaseModel):
             downloaded_files=status.downloaded_files,
             deleted_files=status.deleted_files,
             conflict_files=status.conflict_files,
+            review_files=status.review_files,
+            protected_files=status.protected_files,
             delete_pending_files=status.delete_pending_files,
             delete_failed_files=status.delete_failed_files,
             last_error=status.last_error,
@@ -165,6 +169,8 @@ class SyncTaskDiagnosticCounts(BaseModel):
     downloaded: int = 0
     deleted: int = 0
     conflicts: int = 0
+    review: int = 0
+    protected: int = 0
     delete_pending: int = 0
     delete_failed: int = 0
 

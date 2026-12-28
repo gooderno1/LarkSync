@@ -212,3 +212,12 @@ describe("task diagnostics selection helpers", () => {
     });
   });
 });
+
+it("keeps review-only runs visible without counting a failure or conflict", () => {
+  const task = makeDiagnosticsOverview({
+    status: { state: "needs_review", review_files: 2, protected_files: 1 },
+    counts: { review: 2, protected: 1 },
+    problem_count: 0,
+  });
+  expect(hasFocusedTaskActivity(task)).toBe(true);
+});

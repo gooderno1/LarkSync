@@ -5,6 +5,7 @@ from src.services.sync_runtime import begin_phase, runtime_item
 import os
 import shutil
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -13,6 +14,8 @@ from loguru import logger
 
 from src.core.config import ConfigManager, DeletePolicy
 from src.services.drive_service import DriveService
+from src.services.file_workspace import IdentityChanged
+from src.services.review_flow import already_reviewed, delete_protected, reserve_for_review
 from src.services.sync_block_service import SyncBlockService
 from src.services.sync_link_service import SyncLinkItem, SyncLinkService, stream_task_links
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
@@ -101,7 +104,7 @@ class SyncDeleteSyncService:
             logger.warning("忽略同步根目录删除事件: task_id={} path={}", task.id, local_path)
             return False
         link = await self._link_service.get_by_local_path(str(local_path))
-        if not link or link.pair_role:
+        if not link or link.pair_role or delete_protected(link):
             return False
         if self._should_ignore_path(task, local_path) or not can_delete_path(
             task, local_path, "upload", is_directory=link.cloud_type == "folder",
@@ -138,6 +141,36 @@ class SyncDeleteSyncService:
         )
         return True
 
+    def _report_missing_reviews(
+        self, task: SyncTaskItem, status: SyncTaskStatus, links: list[SyncLinkItem],
+        record_event: RecordEvent, *, cloud: set[str] | None = None,
+    ) -> None:
+        from src.services.markdown_identity import direction_allowed
+
+        for link in links:
+            if not link.review_pending:
+                continue
+            path = Path(link.local_path)
+            if already_reviewed(path) or self._should_ignore_path(task, path):
+                continue
+            if not direction_allowed(task, link, "download" if cloud is not None else "upload"):
+                continue
+            if cloud is None:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    continue
+            elif link.cloud_token in cloud:
+                continue
+            reserve_for_review(path)
+            status.total_files += 1
+            record_event(status, SyncFileEvent(
+                path=str(path), status="identity_review",
+                message="旧文档的一侧缺失，已保留现有内容和映射，未联动删除",
+            ), task)
+
     async def enqueue_missing_local_deletes(
         self,
         *,
@@ -146,8 +179,6 @@ class SyncDeleteSyncService:
         record_event: RecordEvent,
     ) -> None:
         policy, grace_seconds = self.resolve_delete_policy(task)
-        if policy == DeletePolicy.off:
-            return
         root = Path(task.local_path)
         if not root.exists() or not root.is_dir():
             logger.warning(
@@ -156,14 +187,20 @@ class SyncDeleteSyncService:
                 root,
             )
             return
+        if policy == DeletePolicy.off:
+            if hasattr(self._link_service, "pending_reviews"):
+                pending = await self._link_service.pending_reviews(task.id)
+                self._report_missing_reviews(task, status, pending, record_event)
+            return
         links = await self._link_service.list_by_task(task.id)
         if not links:
             return
+        self._report_missing_reviews(task, status, links, record_event)
         expire_at = time.time() + grace_seconds
         missing_folder_roots: list[str] = []
         sorted_links = sorted(links, key=lambda item: len(Path(item.local_path).parts))
         for link in sorted_links:
-            if link.pair_role:
+            if link.pair_role or delete_protected(link):
                 continue
             local_path = Path(link.local_path)
             if self._should_ignore_path(task, local_path) or not can_delete_path(
@@ -223,6 +260,10 @@ class SyncDeleteSyncService:
         record_event: RecordEvent,
     ) -> None:
         policy, grace_seconds = self.resolve_delete_policy(task)
+        if known_cloud_tokens is not None:
+            self._report_missing_reviews(
+                task, status, persisted_links, record_event, cloud=known_cloud_tokens,
+            )
         if policy == DeletePolicy.off:
             return
         expire_at = time.time() + grace_seconds
@@ -233,7 +274,7 @@ class SyncDeleteSyncService:
             key=lambda item: len(Path(item.local_path).parts),
         )
         for link in sorted_links:
-            if link.pair_role:
+            if link.pair_role or delete_protected(link):
                 continue
             if self._should_ignore_path(task, Path(link.local_path)):
                 continue
@@ -319,6 +360,13 @@ class SyncDeleteSyncService:
                     )
             return
 
+        # Missing aliases, ignored paths and folders still claim ownership. Read
+        # the whole scoped group once, before any destructive operation. If the
+        # enumeration fails propagate the error instead of inferring uniqueness.
+        ownership = Counter(
+            [row.cloud_token async for row in stream_task_links(self._link_service, task.id)
+             if row.cloud_token]
+        )
         delete_file = getattr(drive_service, "delete_file", None)
         for tombstone in pending:
             with runtime_item(tombstone.local_path):
@@ -352,15 +400,34 @@ class SyncDeleteSyncService:
                         continue
                     from src.services.markdown_identity import direction_allowed
                     direction = "upload" if tombstone.source == "local" else "download"
-                    blocked = binding.review_pending or bool(binding.pair_role) or not direction_allowed(task,binding,direction)
+                    multiple = ownership[binding.cloud_token] > 1
+                    blocked = delete_protected(binding) or bool(binding.pair_role) or not direction_allowed(task,binding,direction)
                     if tombstone.cloud_type == "folder":
                         async for child in stream_task_links(self._link_service,task.id):
                             if Path(child.local_path).is_relative_to(local_path) and (
-                                child.review_pending or bool(child.pair_role) or not direction_allowed(task,child,direction)
+                                ownership[child.cloud_token] > 1 or delete_protected(child)
+                                or bool(child.pair_role) or not direction_allowed(task,child,direction)
                             ):
+                                multiple = multiple or ownership[child.cloud_token] > 1
                                 blocked = True
                                 break
+                    if multiple:
+                        reason = "云端文件仍绑定到其他本地路径"
+                        await self._tombstone_service.mark_status(
+                            tombstone.id, status="cancelled", reason=reason,
+                        )
+                        record_event(status, SyncFileEvent(
+                            path=tombstone.local_path, status="identity_review",
+                            message=f"{reason}，已取消删除联动",
+                        ), task)
+                        continue
                     if blocked:
+                        if delete_protected(binding) and not already_reviewed(local_path):
+                            reserve_for_review(local_path)
+                            record_event(status, SyncFileEvent(
+                                path=tombstone.local_path, status="identity_review",
+                                message="历史映射受保护，已取消删除请求",
+                            ), task)
                         await self._tombstone_service.mark_status(
                             tombstone.id,status="cancelled",reason="旧映射待核对或原始路径受保护，取消删除",
                         )
@@ -391,27 +458,6 @@ class SyncDeleteSyncService:
                             )
                             continue
                         if tombstone.cloud_token:
-                            active_link = await self.find_active_link_for_cloud_token(
-                                task=task,
-                                cloud_token=tombstone.cloud_token,
-                                excluding_local_path=tombstone.local_path,
-                            )
-                            if active_link:
-                                await self._tombstone_service.mark_status(
-                                    tombstone.id,
-                                    status="cancelled",
-                                    reason="云端文件仍绑定到其他本地路径",
-                                )
-                                record_event(
-                                    status,
-                                    SyncFileEvent(
-                                        path=tombstone.local_path,
-                                        status="skipped",
-                                        message=f"云端文件仍绑定到其他本地路径，取消删除: {active_link.local_path}",
-                                    ),
-                                    task,
-                                )
-                                continue
                             if not callable(delete_file):
                                 await self._tombstone_service.mark_status(
                                     tombstone.id,
@@ -430,7 +476,9 @@ class SyncDeleteSyncService:
                                 )
                                 continue
                             from src.services.file_workspace import confirmed_member
-                            await confirmed_member(task,binding,drive_service)
+                            await confirmed_member(task, binding, drive_service, links=self._link_service)
+                            if binding.cloud_type == "folder":
+                                await self._confirm_folder_members(task, binding, drive_service)
                             # 列目录和网络重试可能跨过一次完整的原子保存。不可读不能等同缺失。
                             try:
                                 local_path.lstat()
@@ -524,6 +572,14 @@ class SyncDeleteSyncService:
                         ),
                         task,
                     )
+                except IdentityChanged as exc:
+                    await self._tombstone_service.mark_status(
+                        tombstone.id, status="cancelled", reason=str(exc),
+                    )
+                    record_event(status, SyncFileEvent(
+                        path=tombstone.local_path, status="identity_review",
+                        message="删除时无法确认对象身份，已取消删除联动",
+                    ), task)
                 except Exception as exc:
                     await self._tombstone_service.mark_status(
                         tombstone.id,
@@ -547,6 +603,51 @@ class SyncDeleteSyncService:
                         tombstone.local_path,
                         exc,
                     )
+
+    async def _confirm_folder_members(
+        self, task: SyncTaskItem, folder: SyncLinkItem, drive: DriveService,
+    ) -> None:
+        """A folder delete also acts on descendants moved into it since the last scan."""
+        from src.services.file_workspace import cloud_children
+        from src.services.markdown_identity import direction_allowed, natural_path
+
+        local = Path(folder.local_path)
+        by_token: dict[str, SyncLinkItem] = {}
+        async for child in stream_task_links(self._link_service, task.id):
+            if Path(child.local_path).is_relative_to(local):
+                if child.cloud_token in by_token:
+                    raise IdentityChanged("目录存在多重映射，保留云端目录")
+                by_token[child.cloud_token] = child
+        pending = [folder]
+        seen = {folder.cloud_token}
+        while pending:
+            parent = pending.pop()
+            for item in await cloud_children(drive, parent.cloud_token):
+                link = by_token.get(item.token)
+                if not link or item.token in seen or item.shortcut_info:
+                    raise IdentityChanged("云端目录包含新成员或身份不明的对象")
+                seen.add(item.token)
+                path = Path(link.local_path)
+                if (
+                    link.cloud_type != item.type or link.cloud_parent_token != parent.cloud_token
+                    or (item.parent_token and item.parent_token != parent.cloud_token)
+                    or path.parent != Path(parent.local_path)
+                    or (link.cloud_name != item.name if link.cloud_name else
+                        natural_path(path, item.type, item.name) != path)
+                    or delete_protected(link) or link.pair_role or link.via_shortcut
+                    or not direction_allowed(task, link, "upload")
+                ):
+                    raise IdentityChanged("云端目录中有变动或受保护的对象")
+                if item.type == "folder":
+                    pending.append(link)
+                    continue
+                if not link.local_hash or not link.cloud_mtime or not (item.modified_time or "").isdecimal():
+                    raise IdentityChanged("无法确认云端目录成员的已同步版本")
+                modified = float(item.modified_time)
+                while modified >= 1e11:
+                    modified /= 1000
+                if modified != link.cloud_mtime:
+                    raise IdentityChanged("云端子文件已更新，保留目录")
 
     async def cleanup_deleted_state(
         self,

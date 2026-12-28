@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import os
 import time
 from dataclasses import dataclass, field
@@ -154,6 +156,39 @@ class DocxTranscoder:
                 local = await self._save_resource(resource, resolved_base, is_image)
                 markdown = markdown.replace(resource.marker, _md_path(resource.relative.with_name(local.name)))
         return markdown
+
+    async def check_mapped_attachments(
+        self, blocks: list[dict], link_map: dict[str, Path], root: Path, scratch: Path,
+    ) -> dict[str, tuple[str, str]]:
+        """An existing link changes rendering, never the need to verify file bytes."""
+        from src.services.file_workspace import IdentityChanged, checked_path
+        from src.services.sync_path_mode import allows_resource_download
+
+        result: dict[str, tuple[str, str]] = {}
+        for block in blocks:
+            if block.get("block_type") != BLOCK_TYPE_FILE:
+                continue
+            token, _ = self._extract_file_info(block)
+            if not token or token not in link_map:
+                continue
+            path = link_map[token]
+            if not path.is_relative_to(root):
+                raise IdentityChanged("附件不属于当前任务，保留原映射")
+            rel = path.relative_to(root).as_posix()
+            checked_path(root, rel)
+            if rel in result:
+                if result[rel][0] != token:
+                    raise IdentityChanged("多个不同附件指向相同路径，暂不确认")
+                continue
+            target = scratch / rel
+            if not allows_resource_download(target):
+                raise IdentityChanged("关联附件受路径规则保护，暂不确认")
+            downloaded = await self._save_resource(_Resource(token, target, Path(rel)), scratch, False)
+            digest = await asyncio.to_thread(fingerprint, downloaded)
+            if not digest:
+                raise RuntimeError("无法核对关联附件内容")
+            result[rel] = (token, digest)
+        return result
 
     async def _save_resource(self, resource: _Resource, base: Path | None, is_image: bool) -> Path:
         target = resource.path

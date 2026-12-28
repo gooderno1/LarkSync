@@ -68,6 +68,17 @@ class MarkdownEntry:
     shortcut: bool = False
 
 
+def owner_candidates(
+    links: list[SyncLinkItem], target: Path, name: str,
+) -> list[SyncLinkItem]:
+    """A same-title alias may be used only in the absence of an exact path."""
+    exact = [item for item in links if key(Path(item.local_path)) == key(target)]
+    return exact or [
+        item for item in links
+        if item.cloud_name == name and Path(item.local_path).parent == target.parent
+    ]
+
+
 def plan_paths(entries: dict[int, MarkdownEntry], links: list[SyncLinkItem]) -> dict[int, Path]:
     """Resolve the whole manifest first. A selected subset must produce the same allocation."""
     by_path = {key(Path(link.local_path)): link for link in links}
@@ -80,12 +91,7 @@ def plan_paths(entries: dict[int, MarkdownEntry], links: list[SyncLinkItem]) -> 
     result: dict[int, Path] = {}
     for seq, entry in entries.items():
         bound = by_object.get((entry.token, entry.kind), [])
-        old = [
-            link
-            for link in bound
-            if key(Path(link.local_path)) == key(entry.target)
-            or (link.cloud_name == entry.name and Path(link.local_path).parent == entry.target.parent)
-        ]
+        old = owner_candidates(bound, entry.target, entry.name)
         if len(old) == 1:
             result[seq] = Path(old[0].local_path)
         else:

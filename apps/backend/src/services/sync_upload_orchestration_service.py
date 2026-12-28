@@ -11,6 +11,8 @@ from src.core.error_text import describe_exception
 from src.services.docx_service import DocxService
 from src.services.drive_service import DriveService
 from src.services.file_uploader import FileUploader
+from src.services.file_workspace import IdentityChanged
+from src.services.review_flow import already_reviewed
 from src.services.import_task_service import ImportTaskService
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_runtime import begin_phase, observe_item, advance_item, discover_items
@@ -69,6 +71,8 @@ class SyncUploadOrchestrationService:
             def collect_files() -> list[Path]:
                 files = []
                 for path in self._iter_local_files(task):
+                    if already_reviewed(path):
+                        continue
                     files.append(path)
                     discover_items(phase="scanning_local")
                 return files
@@ -113,7 +117,7 @@ class SyncUploadOrchestrationService:
                 await self._prefill_links_from_cloud(task, runtime.drive_service)
             if allow_deletes:
                 await self._enqueue_missing_local_deletes(task=task, status=status)
-            path_list = list(paths)
+            path_list = [path for path in paths if not already_reviewed(path)]
             status.total_files += len(path_list)
             begin_phase("uploading", direction="upload", total=len(path_list))
             for path in path_list:
@@ -155,6 +159,10 @@ class SyncUploadOrchestrationService:
                 runtime.drive_service,
                 runtime.import_task_service,
                 force=force,
+            )
+        except IdentityChanged as exc:
+            self._record_event(
+                status, SyncFileEvent(path=str(path), status="identity_review", message=str(exc)), task,
             )
         except FileNotFoundError:
             try:

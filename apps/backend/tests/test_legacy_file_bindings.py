@@ -15,7 +15,7 @@ from test_sync_runner import (
 )
 
 from src.db.session import dispose_engines, get_session_maker, init_db
-from src.services.drive_service import DriveNode
+from src.services.drive_service import DriveFile, DriveFileList, DriveNode
 from src.services.sync_link_service import SyncLinkService
 from src.services.sync_path_mode import PathSyncRule
 from src.services.sync_runner import SyncTaskRunner
@@ -55,6 +55,9 @@ class PaginatedDrive(FakeDriveService):
     def __init__(self, files):
         super().__init__(DriveNode(token="root", name="root", type="folder"))
         self.files = files
+
+    async def list_files(self, folder_token, **kwargs):
+        return DriveFileList(files=[DriveFile.model_validate(f.model_dump()) for f in self.files])
 
     async def scan_folder(self, folder_token, name=None, *, skip_folder=None, on_file=None):
         if on_file:
@@ -105,7 +108,7 @@ async def test_v14_migration_protects_old_docx_and_preserves_identity_once(tmp_p
             conn.execute("ALTER TABLE sync_links DROP COLUMN " + field)
     await init_db(url)
     await init_db(url)
-    backups = list(tmp_path.glob("pre.db.pre-v16-*.bak"))
+    backups = list(tmp_path.glob("pre.db.pre-v17-*.bak"))
     assert len(backups) == 1
     with sqlite3.connect(backups[0]) as backup:
         assert backup.execute("PRAGMA quick_check").fetchone() == ("ok",)
@@ -393,7 +396,8 @@ async def test_moved_object_never_binds_a_second_local_path(tmp_path, links):
     status = await run(links, task(root), [node("same", "renamed.md", "file")])
     assert path.read_bytes() == b"first" and not (root / "renamed.md").exists()
     assert len(await links.list_by_task("task")) == 1
-    assert status.failed_files == 1
+    assert status.failed_files == 0 and status.state == "needs_review"
+    assert status.review_files == status.protected_files == 1
 
 
 @pytest.mark.parametrize("kind", ["renamed", "shortcut", "missing"])

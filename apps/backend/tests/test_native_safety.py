@@ -323,7 +323,8 @@ async def test_unverified_docx_upload_does_not_proceed_on_refresh(tmp_path):
         drive_service=FakeDriveService([]),
         force=True,
     )
-    assert blocked and status.failed_files == 1
+    assert blocked and status.failed_files == 0
+    assert status.protected_files == 1 and status.outcome() == "needs_review"
 
 
 @pytest.mark.asyncio
@@ -468,4 +469,5 @@ async def test_upload_only_also_needs_a_verified_cloud_baseline(tmp_path):
         markdown="edits",
         drive_service=FakeDriveService([]),
     )
-    assert status.failed_files == 1
+    assert status.failed_files == 0 and status.protected_files == 1
+    assert status.outcome() == "needs_review"

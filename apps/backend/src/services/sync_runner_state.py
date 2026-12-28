@@ -6,7 +6,7 @@ from typing import Literal
 
 from src.services.sync_runtime import SyncRuntime
 
-SyncState = Literal["idle", "running", "success", "failed", "cancelled"]
+SyncState = Literal["idle", "running", "success", "failed", "cancelled", "needs_review"]
 SYNC_LOG_LIMIT = 200
 
 
@@ -39,6 +39,14 @@ class SyncTaskStatus:
     current_run_id: str | None = None
     last_files: list[SyncFileEvent] = field(default_factory=list)
     runtime: SyncRuntime | None = None
+
+    review_files: int = 0
+    protected_files: int = 0
+
+    def outcome(self) -> SyncState:
+        if self.failed_files or self.delete_failed_files:
+            return "failed"
+        return "needs_review" if self.review_files else "success"
 
     @property
     def is_running(self) -> bool:

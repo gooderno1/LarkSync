@@ -54,6 +54,9 @@ from src.services.sync_path_upload_service import SyncPathUploadService
 from src.services.sync_path_policy import iter_sync_local_files, should_ignore_sync_path
 from src.services.sync_cloud_folder_service import SyncCloudFolderService
 from src.services.sync_markdown_cloud_doc_service import SyncMarkdownCloudDocService
+from src.services.binding_index import BindingIndex
+from src.services.review_flow import review_run
+from src.services.file_workspace import IdentityChanged
 from src.services.sync_markdown_upload_service import SyncMarkdownUploadService
 from src.services.sync_run_event_service import SyncRunEventService
 from src.services.sync_run_service import SyncRunService
@@ -222,7 +225,6 @@ class SyncTaskRunner:
             export_extension_map=_EXPORT_EXTENSION_MAP,
             flatten_folders=_flatten_folders,
             flatten_files=_flatten_files,
-            build_link_map=_build_link_map,
             merge_synced_link_map=_merge_synced_link_map,
             folder_cloud_tokens=_folder_cloud_tokens,
             sync_cloud_folder_links=lambda *args, **kwargs: self._sync_cloud_folder_links(*args, **kwargs),
@@ -272,6 +274,7 @@ class SyncTaskRunner:
         self._markdown_upload_service = SyncMarkdownUploadService(
             link_service=self._link_service,
             doc_locks=self._doc_locks,
+            review_projector=self._transcoder,
             upload_file=lambda *args, **kwargs: self._upload_file(*args, **kwargs),
             create_cloud_doc_for_markdown=lambda *args, **kwargs: self._create_cloud_doc_for_markdown(*args, **kwargs),
             block_markdown_upload_when_cloud_changed=lambda *args, **kwargs: self._block_markdown_upload_when_cloud_changed(*args, **kwargs),
@@ -318,7 +321,8 @@ class SyncTaskRunner:
         self._executing_tasks.add(task_id)
         self._running_tasks.add(task_id)
         try:
-            yield
+            with review_run():
+                yield
         finally:
             if self._tasks.get(task_id) is asyncio.current_task():
                 self._tasks.pop(task_id, None)
@@ -586,7 +590,7 @@ class SyncTaskRunner:
                 with runtime_scope(status.runtime):
                     begin_phase("processing")
                     await executor(status)
-                status.state = "failed" if status.failed_files > 0 else "success"
+                status.state = status.outcome()
                 status.finished_at = time.time()
                 return status
             except Exception as exc:
@@ -597,7 +601,7 @@ class SyncTaskRunner:
                 raise
             finally:
                 if status.state == "running":
-                    status.state = "failed" if status.failed_files > 0 else "success"
+                    status.state = status.outcome()
                     status.finished_at = time.time()
                 self._record_event(
                     status,
@@ -712,7 +716,7 @@ class SyncTaskRunner:
                 await self._run_additive_reconciliation_if_needed(task, status)
                 self._recheck_deletes.discard(task.id)
                 await self._run_upload_paths(task, status, ready_paths)
-                status.state = "failed" if status.failed_files > 0 else "success"
+                status.state = status.outcome()
                 status.finished_at = time.time()
             except asyncio.CancelledError:
                 status.state = "cancelled"
@@ -764,7 +768,7 @@ class SyncTaskRunner:
             try:
                 await self._run_additive_reconciliation_if_needed(task, status)
                 await self._run_download(task, status)
-                status.state = "failed" if status.failed_files > 0 else "success"
+                status.state = status.outcome()
                 status.finished_at = time.time()
             except asyncio.CancelledError:
                 status.state = "cancelled"
@@ -819,6 +823,8 @@ class SyncTaskRunner:
         status.downloaded_files = 0
         status.deleted_files = 0
         status.conflict_files = 0
+        status.review_files = 0
+        status.protected_files = 0
         status.delete_pending_files = 0
         status.delete_failed_files = 0
         status.last_error = None
@@ -871,7 +877,7 @@ class SyncTaskRunner:
                 await self._run_download(task, status)
             if task_supports_direction(task, "upload"):
                 await self._run_upload(task, status)
-            status.state = "failed" if status.failed_files > 0 else "success"
+            status.state = status.outcome()
             status.finished_at = time.time()
         except asyncio.CancelledError:
             status.state = "cancelled"
@@ -1030,6 +1036,8 @@ class SyncTaskRunner:
                     downloaded_files=status.downloaded_files,
                     deleted_files=status.deleted_files,
                     conflict_files=status.conflict_files,
+                    review_files=status.review_files,
+                    protected_files=status.protected_files,
                     delete_pending_files=status.delete_pending_files,
                     delete_failed_files=status.delete_failed_files,
                     last_error=status.last_error,
@@ -1059,6 +1067,7 @@ class SyncTaskRunner:
                     + status.downloaded_files
                     + status.deleted_files
                     + status.conflict_files
+                    + status.review_files
                     + status.delete_pending_files
                     + status.delete_failed_files
                     + status.failed_files
@@ -1454,7 +1463,7 @@ class SyncTaskRunner:
         """双向同步上传前校验云端是否相对本地基线已变化。"""
         if force and status.trigger_source == "conflict_resolution":
             from src.services.file_workspace import confirmed_member
-            await confirmed_member(task,link,drive_service)
+            await confirmed_member(task, link, drive_service, links=self._link_service)
             logger.info(
                 "冲突处理按本地优先强制覆盖云端: task_id={} path={} token={}",
                 task.id,
@@ -1477,6 +1486,11 @@ class SyncTaskRunner:
                 raise RuntimeError("云文档缺少可验证的已同步基线")
             if cloud_mtime is None or cloud_mtime <= 0:
                 raise RuntimeError("云端对象不在已绑定目录或缺少有效更新时间")
+        except IdentityChanged as exc:
+            self._record_event(
+                status, SyncFileEvent(path=str(path), status="identity_review", message=str(exc)), task,
+            )
+            return True
         except Exception as exc:
             status.failed_files += 1
             status.last_error = f"上传前云端状态校验失败: {exc}"
@@ -1560,7 +1574,7 @@ class SyncTaskRunner:
     ) -> float | None:
         from src.services.file_workspace import confirmed_member
 
-        _, item = await confirmed_member(task, link, drive_service)
+        _, item = await confirmed_member(task, link, drive_service, links=self._link_service)
         if item.modified_time is None:
             return None
         return _parse_mtime(item.modified_time)
@@ -2810,35 +2824,12 @@ def _resolve_target(node: DriveNode) -> tuple[str, str]:
     return token, node_type
 
 
-def _build_link_map(
-    files: Iterable[tuple[DriveNode, Path]], local_root: str | Path
-) -> dict[str, Path]:
-    mapping: dict[str, Path] = {}
-    root = Path(local_root)
-    for node, relative_dir in files:
-        token, node_type = _resolve_target(node)
-        target_dir = root / relative_dir
-        if node_type in {"docx", "doc"}:
-            mapping[token] = target_dir / _docx_filename(node.name)
-        elif node_type in _EXPORT_EXTENSION_MAP:
-            mapping[token] = target_dir / _export_filename(
-                node.name, _EXPORT_EXTENSION_MAP[node_type]
-            )
-        elif node_type == "file":
-            mapping[token] = target_dir / sanitize_filename(node.name)
-    return mapping
-
-
 def _merge_synced_link_map(
     mapping: dict[str, Path], synced_links: Iterable[SyncLinkItem]
 ) -> dict[str, Path]:
     merged = dict(mapping)
-    for item in synced_links:
-        token = (item.cloud_token or "").strip()
-        if not token or token in merged:
-            continue
-        local_path = Path(item.local_path)
-        if local_path.exists() and local_path.is_file():
+    for token, local_path in BindingIndex(synced_links).unambiguous().items():
+        if token not in merged and local_path.is_file():
             merged[token] = local_path
     return merged
 

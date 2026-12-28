@@ -248,7 +248,7 @@ export type SyncRuntimeSnapshot = {
 
 export type SyncTaskStatus = {
   task_id: string;
-  state: "idle" | "running" | "success" | "failed" | "cancelled";
+  state: "idle" | "running" | "success" | "failed" | "cancelled" | "needs_review";
   started_at?: number | null;
   finished_at?: number | null;
   total_files: number;
@@ -259,6 +259,8 @@ export type SyncTaskStatus = {
   downloaded_files: number;
   deleted_files: number;
   conflict_files: number;
+  review_files?: number;
+  protected_files?: number;
   delete_pending_files: number;
   delete_failed_files: number;
   last_error?: string | null;
@@ -277,6 +279,8 @@ export type SyncTaskDiagnosticCounts = {
   downloaded: number;
   deleted: number;
   conflicts: number;
+  review?: number;
+  protected?: number;
   delete_pending: number;
   delete_failed: number;
 };
@@ -303,7 +307,7 @@ export type SyncTaskOverview = {
 
 export type SyncTaskRunSummary = {
   run_id: string;
-  state: "idle" | "running" | "success" | "failed" | "cancelled";
+  state: "idle" | "running" | "success" | "failed" | "cancelled" | "needs_review";
   run_kind?: "activity" | "legacy_check";
   has_activity?: boolean;
   started_at?: number | null;

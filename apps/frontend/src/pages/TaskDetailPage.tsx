@@ -110,7 +110,7 @@ function countLastFileStatus(status: SyncTaskStatus | undefined, matcher: (value
 function runTone(state?: string | null): Tone {
   if (state === "running") return "info";
   if (state === "success" || state === "idle") return "success";
-  if (state === "cancelled") return "warning";
+  if (state === "cancelled" || state === "needs_review") return "warning";
   if (state === "failed") return "danger";
   return "neutral";
 }
@@ -179,7 +179,7 @@ function RunHistoryTable({ runs, runSizes }: { runs: SyncTaskRunSummary[]; runSi
               <td className="px-2.5 py-1">{runSizes[run.run_id] || "--"}</td>
               <td className="px-2.5 py-1 text-center">
                 {run.state === "success" ? <IconCircleCheck className="mx-auto h-4 w-4 text-[#10b981]" /> :
-                  run.state === "cancelled" || run.state === "failed" ? <IconAlertTriangle className="mx-auto h-4 w-4 text-[#f59e0b]" /> : "--"}
+                  run.state === "cancelled" || run.state === "failed" || run.state === "needs_review" ? <IconAlertTriangle className="mx-auto h-4 w-4 text-[#f59e0b]" /> : "--"}
               </td>
             </tr>
           ))}
@@ -213,7 +213,8 @@ function CurrentRunPanel({
   const hasRun = Boolean(view.running || status?.runtime || activeRun || status?.current_run_id || task.last_run_at);
   const preflight = view.running && status?.state !== "running" && status?.runtime?.phase !== "finalizing";
   const runId = preflight || (view.running && !status?.current_run_id) ? "正在检查，尚无活动记录" : status?.current_run_id || activeRun?.run_id || "暂无运行 ID";
-  const stateKey = view.running ? "running" : status?.state || activeRun?.state || "idle";
+  const stateKey = view.running ? "running"
+    : status && (status.state !== "idle" || status.started_at) ? status.state : activeRun?.state || "idle";
   const startedAt = status?.runtime?.started_at ?? status?.started_at ?? activeRun?.started_at ?? task.last_run_at ?? null;
   const metrics = [
     { label: "上传文件", value: status?.uploaded_files ?? activeRun?.counts.uploaded ?? 0, hint: "本地到云端", color: "text-[#047857]" },
@@ -333,10 +334,14 @@ export function TaskDetailPage({ taskId, onBack, showcase }: TaskDetailPageProps
 
   const diagnostics = showcaseData?.diagnostics ?? diagnosticsQuery.data;
   const stats = showcaseData?.stats ?? liveStats;
+  const latest = diagnostics?.selected_run ?? diagnostics?.recent_runs?.[0];
+  const historical = !isTaskExecuting(status) && (!status || (status.state === "idle" && !status.started_at && !status.finished_at));
+  const reviewCount = (historical ? latest?.counts.review : status?.review_files) ?? 0;
+  const protectedCount = (historical ? latest?.counts.protected : status?.protected_files) ?? 0;
   const conflictCount = showcaseMode ? status?.conflict_files ?? 0 : taskConflicts.length;
   const health = deriveTaskHealth({
     enabled: task.enabled,
-    state: status?.state,
+    state: historical ? latest?.state : status?.state,
     running: isTaskExecuting(status),
     lastFiles: status?.last_files,
     conflictCount,
@@ -510,7 +515,13 @@ export function TaskDetailPage({ taskId, onBack, showcase }: TaskDetailPageProps
                 <p className="mt-2 truncate text-[11px] font-medium text-[#334762]">{problems[0] ? shortPath(problems[0].path, 34) : "有文件需要检查"}</p>
                 <p className="mt-0.5 text-[10px] text-[#6b7f96]">请前往冲突处理页完成决策</p>
               </div>
-            ) : <div className="mt-2.5 rounded-md border border-[#a7f3d0] bg-[#ecfdf5] p-2.5 text-xs text-[#047857]">当前没有待处理问题</div>}
+            ) : reviewCount ? null : <div className="mt-2.5 rounded-md border border-[#a7f3d0] bg-[#ecfdf5] p-2.5 text-xs text-[#047857]">当前没有待处理问题</div>}
+            {reviewCount > 0 && (
+              <div className="mt-2 rounded-md border border-[#fde68a] bg-[#fffbeb] p-2.5 text-xs text-[#92400e]">
+                <p>{historical ? "上轮" : "本轮"}内容待核对 {Math.max(0, reviewCount - protectedCount)} · 映射保护 {protectedCount}</p>
+                <p className="mt-1">已保留双方。内容差异可在文件与版本查看，路径变化请查看活动记录。</p>
+              </div>
+            )}
             <button className="mt-2 text-xs font-semibold text-[#3370ff]" type="button">查看全部 ›</button>
           </section>
 

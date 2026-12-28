@@ -210,8 +210,13 @@ class DriveService:
         _relative_parts: tuple[str, ...] = (),
         _via_shortcut: bool = False,
         on_file: Callable[[DriveNode, tuple[str, ...]], None] | None = None,
+        _shortcuts: list[tuple[DriveNode, tuple[str, ...]]] | None = None,
     ) -> DriveNode:
-        visited = visited or set()
+        is_root = _shortcuts is None
+        if _shortcuts is None:
+            _shortcuts = []
+        if visited is None:
+            visited = set()
         if folder_token in visited or (skip_folder and skip_folder(_relative_parts)):
             return DriveNode(
                 token=folder_token,
@@ -238,9 +243,21 @@ class DriveService:
             file_list = await self.list_files(folder_token, page_token=page_token)
             discover_items(len(file_list.files), phase="scanning_cloud")
             for item in file_list.files:
+                shortcut = item.shortcut_info
+                parts = (*_relative_parts, item.name)
+                if item.type == "shortcut" and shortcut and shortcut.target_type == "folder":
+                    # Keep the tree position but defer all shortcut I/O until the
+                    # complete direct tree (including later pages) has been scanned.
+                    deferred = DriveNode(
+                        token=shortcut.target_token or item.token, name=item.name, type="folder",
+                        via_shortcut=True, parent_token=item.parent_token or folder_token,
+                    )
+                    node.children.append(deferred)
+                    _shortcuts.append((deferred, parts))
+                    continue
                 child = await self._build_node(
                     item, visited, skip_folder=skip_folder, on_file=on_file,
-                    relative_parts=(*_relative_parts, item.name),
+                    relative_parts=parts, shortcuts=_shortcuts,
                     via_shortcut=_via_shortcut,
                 )
                 child.via_shortcut = bool(child.via_shortcut or _via_shortcut or item.shortcut_info)
@@ -255,12 +272,29 @@ class DriveService:
                 raise RuntimeError("云端分页游标缺失或重复，终止本次扫描以保护本地文件")
             seen_pages.add(file_list.next_page_token)
             page_token = file_list.next_page_token
+        if is_root:
+            # Children discovered through deferred shortcuts append to this
+            # queue; visited applies across the entire invocation, including cycles.
+            index = 0
+            while index < len(_shortcuts):
+                end = len(_shortcuts)
+                for placeholder, parts in sorted(_shortcuts[index:end], key=lambda row: row[1]):
+                    if placeholder.token in visited:
+                        continue
+                    subtree = await self.scan_folder(
+                        placeholder.token, placeholder.name, placeholder.parent_token,
+                        visited, skip_folder=skip_folder, on_file=on_file,
+                        _relative_parts=parts, _via_shortcut=True, _shortcuts=_shortcuts,
+                    )
+                    placeholder.children = subtree.children
+                index = end
         return node
 
     async def _build_node(
         self, item: DriveFile, visited: set[str], *,
         skip_folder: Callable[[tuple[str, ...]], bool] | None = None,
         relative_parts: tuple[str, ...] = (),
+        shortcuts: list[tuple[DriveNode, tuple[str, ...]]] | None = None,
         via_shortcut: bool = False,
         on_file: Callable[[DriveNode, tuple[str, ...]], None] | None = None,
     ) -> DriveNode:
@@ -295,7 +329,7 @@ class DriveService:
                 parent_token=item.parent_token,
                 visited=visited,
                 skip_folder=skip_folder, on_file=on_file,
-                _relative_parts=relative_parts, _via_shortcut=via_shortcut,
+                _relative_parts=relative_parts, _via_shortcut=via_shortcut, _shortcuts=shortcuts,
             )
 
         return DriveNode(

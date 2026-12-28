@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, nullcontext
-from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
@@ -145,7 +144,7 @@ async def review_document(task_id: str, req: LegacyRequest) -> Review:
         bound = await ws.resolve(req.path, req.binding)
         runtime = sync.runner._resolve_download_runtime_services()
         try:
-            _, member = await ws.member(runtime.drive_service, bound)
+            parent, member = await ws.member(runtime.drive_service, bound)
             if not member.modified_time or not member.modified_time.isdecimal():
                 raise WorkspaceError("飞书未提供有效的更新时间")
             mtime = float(member.modified_time)
@@ -153,15 +152,16 @@ async def review_document(task_id: str, req: LegacyRequest) -> Review:
                 mtime /= 1000
 
             async def validate():
-                _, fresh = await ws.member(runtime.drive_service, bound)
-                if (fresh.modified_time, fresh.name) != (member.modified_time, member.name):
+                new_parent, fresh = await ws.member(runtime.drive_service, bound)
+                if (new_parent, fresh.modified_time, fresh.name) != (parent, member.modified_time, member.name):
                     raise WorkspaceError("云端已发生变化，请重新核对")
 
-            mapping = {
-                link.cloud_token: Path(link.local_path)
-                async for link in stream_task_links(ws.links, task_id)
-                if ws.row(link)
-            }
+            from src.services.binding_index import BindingIndex
+
+            mapping = BindingIndex([
+                link async for link in stream_task_links(ws.links, task_id) if ws.row(link)
+            ]).unambiguous()
+            mapping[bound.link.cloud_token] = bound.path
             report = await LegacyDocuments(ws, runtime.docx_service, runtime.transcoder).inspect(
                 bound,
                 mapping,
@@ -169,6 +169,7 @@ async def review_document(task_id: str, req: LegacyRequest) -> Review:
                 proof=req.proof,
                 mtime=mtime,
                 cloud_name=member.name,
+                cloud_parent=parent,
                 check_member=validate,
             )
             if report.verified and req.action == "local":

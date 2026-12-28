@@ -154,7 +154,8 @@ async def test_replacement_during_remote_membership_check_blocks_delete(tmp_path
     service = SimpleNamespace(list_pending=AsyncMock(return_value=[marker]), mark_status=AsyncMock())
     runner._delete_sync_service._tombstone_service = service
 
-    async def restore(*args):
+    async def restore(*args, **kwargs):
+        assert kwargs.get("links") is runner._link_service
         path.write_bytes(b"new")
 
     monkeypatch.setattr("src.services.file_workspace.confirmed_member", restore)

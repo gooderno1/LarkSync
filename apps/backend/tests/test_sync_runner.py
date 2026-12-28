@@ -3127,6 +3127,10 @@ async def test_process_pending_deletes_deletes_cloud_folder_and_cleans_descendan
 
     class DriveWithDelete(FakeDriveService):
         async def list_files(self, folder_token, **kwargs):
+            if folder_token == "fld-to-delete":
+                # The remote child has already gone; a nonempty response here
+                # would need independent descendant membership evidence.
+                return DriveFileList(files=[])
             return DriveFileList(files=[DriveFile(token="fld-to-delete",type="folder",name=folder_path.name)])
 
         def __init__(self) -> None:
@@ -3465,7 +3469,8 @@ async def test_process_pending_deletes_cancels_cloud_delete_when_token_has_activ
     assert tombstone_service.pending == []
     assert tombstone_service.marked[-1][1] == "cancelled"
     assert tombstone_service.marked[-1][2] == "云端文件仍绑定到其他本地路径"
-    assert any(item.status == "skipped" for item in status.last_files)
+    assert any(item.status == "identity_review" for item in status.last_files)
+    assert status.failed_files == 0 and status.protected_files == 1
     assert not any(item.status == "deleted" for item in status.last_files)
 
 

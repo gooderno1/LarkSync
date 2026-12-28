@@ -1793,15 +1793,17 @@ def do_wait_task(base_url: str, task_id: str, *, timeout: float = 60,
             raise CliError("RUN_REPLACED", "任务已开始另一次运行，不能将其结果当作本次结果。",
                            next_step="运行 task-diagnostics --run-id 查询原运行。", details=status)
         run_id = run_id or observed_run
-        finished = (status.get("state") in ("success", "failed", "cancelled")
+        finished = (status.get("state") in ("success", "failed", "cancelled", "needs_review")
                     and status.get("finished_at") is not None)
-        complete = finished and status["state"] == "success" and not status.get("failed_files", 0)
+        complete = (finished and status["state"] == "success" and not status.get("failed_files", 0)
+                    and not status.get("review_files", 0))
         timed_out = not finished and time.monotonic() >= deadline
         if finished or timed_out:
             return {"action": "task-wait", "task_id": task_id, "run_id": run_id,
                     "status": status, "sync_complete": bool(complete),
                     "finished": finished, "timed_out": timed_out,
                     "next_step": "读取本地目录。" if complete else
+                        "在任务详情的「文件与版本」中查看待核对项。" if status.get("state") == "needs_review" else
                         "读取 task-diagnostics；若仍在运行，可再次 task-wait。"}
         time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
         status = None

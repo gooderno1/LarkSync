@@ -50,6 +50,7 @@ export function TasksPageHeader({
             <option value="all">全部状态</option>
             <option value="running">同步中</option>
             <option value="idle">空闲</option>
+            <option value="needs_review">待核对</option>
             <option value="failed">失败</option>
             <option value="paused">已停用</option>
           </select>

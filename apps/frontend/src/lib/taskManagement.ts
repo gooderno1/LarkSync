@@ -86,6 +86,10 @@ export function deriveTaskHealth({
     };
   }
 
+  if (state === "needs_review") {
+    return { tone: "warning", label: "待核对", isRunning, hasFailure, pendingRealtimeCount };
+  }
+
   if (pendingRealtimeCount > 0) {
     return {
       tone: "warning",

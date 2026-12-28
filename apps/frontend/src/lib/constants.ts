@@ -40,6 +40,10 @@ export const intervalUnitLabels: Record<string, string> = {
 export const statusLabelMap: Record<string, string> = {
   downloaded: "下载",
   uploaded: "上传",
+  reviewed: "已核对",
+  review_required: "内容待核对",
+  identity_review: "映射保护",
+  needs_review: "待核对",
   upload_verified: "已核验一致",
   deleted: "删除成功",
   delete_pending: "待删除",
@@ -66,6 +70,7 @@ export const stateLabels: Record<string, string> = {
   failed: "失败",
   cancelled: "已取消",
   paused: "已停用",
+  needs_review: "待核对",
 };
 
 export const stateTones: Record<string, Tone> = {
@@ -75,4 +80,5 @@ export const stateTones: Record<string, Tone> = {
   failed: "danger",
   cancelled: "warning",
   paused: "warning",
+  needs_review: "warning",
 };

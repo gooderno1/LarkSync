@@ -25,7 +25,7 @@ LarkSync 桌面应用负责授权、常驻同步和凭据存储。此技能通�
 4. 用 `auth-verify` 检查云目录读取；它不代表写入权限已验证。用 `drive-list` 查询目标目录，按 `next_page_token` 翻页。不要默认递归扫描全盘。
 5. 写 JSON 任务配置，调用 `task-plan --spec-file PATH`。默认 `download_only`、`delete_policy: off`。遵循用户已授权的方向；没有授权时不要扩大到上传或删除。预览无网络和文件写入，不代表路径冲突或云权限已经验证。
 6. 向用户简要说明具体账号、云目录、本地路径和方向。已有明确授权即可 `task-create --spec-file PATH`，无需重复请求确认。启用任务保存后可能立即运行。
-7. 运行 `task-wait --task-id ID --timeout 60`。只有 `sync_complete: true` 才能报告本次同步完成。超时只表示尚未完成；`RUN_REPLACED` 表示运行被替换，用运行 ID 查诊断。
+7. 运行 `task-wait --task-id ID --timeout 60`。只有 `sync_complete: true` 才能报告本次同步完成。`needs_review` 表示运行结束，仍需核对内容或映射。保留双方，查看任务详情和活动记录。超时只表示尚未完成。`RUN_REPLACED` 表示运行被替换，用运行 ID 查诊断。
 
 ## 日常维护
 

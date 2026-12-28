@@ -36,6 +36,8 @@ class SyncRunItem:
     updated_at: float
     run_kind: str = "activity"
     has_activity: bool = True
+    review_files: int = 0
+    protected_files: int = 0
 
 
 class SyncRunService:
@@ -77,6 +79,8 @@ class SyncRunService:
                         downloaded_files=0,
                         deleted_files=0,
                         conflict_files=0,
+                        review_files=0,
+                        protected_files=0,
                         delete_pending_files=0,
                         delete_failed_files=0,
                         last_error=None,
@@ -101,6 +105,8 @@ class SyncRunService:
                     record.downloaded_files = 0
                     record.deleted_files = 0
                     record.conflict_files = 0
+                    record.review_files = 0
+                    record.protected_files = 0
                     record.delete_pending_files = 0
                     record.delete_failed_files = 0
                     record.last_error = None
@@ -128,6 +134,8 @@ class SyncRunService:
                 downloaded_files=0,
                 deleted_files=0,
                 conflict_files=0,
+                review_files=0,
+                protected_files=0,
                 delete_pending_files=0,
                 delete_failed_files=0,
                 last_error=None,
@@ -158,11 +166,13 @@ class SyncRunService:
         last_error: str | None,
         run_kind: str | None = None,
         has_activity: bool | None = None,
+        review_files: int = 0,
+        protected_files: int = 0,
     ) -> SyncRunItem:
         now = time.time()
         safe_started_at = started_at if started_at is not None else now
         inferred_activity = (
-            state in {"running", "failed", "cancelled"}
+            state in {"running", "failed", "cancelled", "needs_review"}
             or bool(last_error)
             or sum(
                 (
@@ -170,6 +180,7 @@ class SyncRunService:
                     downloaded_files,
                     deleted_files,
                     conflict_files,
+                    review_files,
                     delete_pending_files,
                     delete_failed_files,
                     failed_files,
@@ -200,6 +211,8 @@ class SyncRunService:
                         downloaded_files=downloaded_files,
                         deleted_files=deleted_files,
                         conflict_files=conflict_files,
+                        review_files=review_files,
+                        protected_files=protected_files,
                         delete_pending_files=delete_pending_files,
                         delete_failed_files=delete_failed_files,
                         last_error=last_error,
@@ -224,6 +237,8 @@ class SyncRunService:
                     record.downloaded_files = downloaded_files
                     record.deleted_files = deleted_files
                     record.conflict_files = conflict_files
+                    record.review_files = review_files
+                    record.protected_files = protected_files
                     record.delete_pending_files = delete_pending_files
                     record.delete_failed_files = delete_failed_files
                     record.last_error = last_error
@@ -251,6 +266,8 @@ class SyncRunService:
                 downloaded_files=downloaded_files,
                 deleted_files=deleted_files,
                 conflict_files=conflict_files,
+                review_files=review_files,
+                protected_files=protected_files,
                 delete_pending_files=delete_pending_files,
                 delete_failed_files=delete_failed_files,
                 last_error=last_error,
@@ -339,6 +356,8 @@ class SyncRunService:
                 SyncRun.downloaded_files,
                 SyncRun.deleted_files,
                 SyncRun.conflict_files,
+                SyncRun.review_files,
+                SyncRun.protected_files,
                 SyncRun.delete_pending_files,
                 SyncRun.delete_failed_files,
                 SyncRun.last_error,
@@ -382,6 +401,8 @@ class SyncRunService:
                         downloaded_files=row.downloaded_files,
                         deleted_files=row.deleted_files,
                         conflict_files=row.conflict_files,
+                        review_files=row.review_files,
+                        protected_files=row.protected_files,
                         delete_pending_files=row.delete_pending_files,
                         delete_failed_files=row.delete_failed_files,
                         last_error=row.last_error,
@@ -416,6 +437,8 @@ class SyncRunService:
             downloaded_files=record.downloaded_files,
             deleted_files=record.deleted_files,
             conflict_files=record.conflict_files,
+            review_files=record.review_files,
+            protected_files=record.protected_files,
             delete_pending_files=record.delete_pending_files,
             delete_failed_files=record.delete_failed_files,
             last_error=record.last_error,

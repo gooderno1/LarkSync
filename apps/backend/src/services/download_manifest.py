@@ -23,12 +23,14 @@ class DownloadManifest:
         self._db = sqlite3.connect("")
         self._db.executescript("""
             PRAGMA cache_size=-1024;
-            CREATE TABLE files (seq INTEGER PRIMARY KEY, node TEXT NOT NULL, directory TEXT NOT NULL);
+            CREATE TABLE files (seq INTEGER PRIMARY KEY, node TEXT NOT NULL, directory TEXT NOT NULL,
+                                token TEXT NOT NULL, shortcut INTEGER NOT NULL);
         """)
         self._sub_ids: dict[int, str] = {}
         self._markdown: dict[int, MarkdownEntry] = {}
         self._targets: dict[int, Path] = {}
         self.blocked: set[int] = set()
+        self.ambiguous: set[str] = set()
         self._winners: dict[str, int] = {}
         self._duplicates: list[int] = []
         self._excluded: set[int] = set()
@@ -59,27 +61,33 @@ class DownloadManifest:
                     bool(node.shortcut_info or node.via_shortcut),
                 )
         self._db.execute(
-            "INSERT INTO files VALUES(?,?,?)",
+            "INSERT INTO files VALUES(?,?,?,?,?)",
             (
                 self.count,
                 node.model_dump_json(exclude={"children"}, exclude_none=True),
                 str(directory),
+                (node.shortcut_info.target_token if node.shortcut_info else None) or node.token,
+                int(bool(node.via_shortcut or node.shortcut_info)),
             ),
         )
 
     def plan_markdown(self, links: list[SyncLinkItem]) -> None:
         self._targets = plan_paths(self._markdown, links)
-        established: dict[str, set[Path]] = {}
-        for link in links:
-            established.setdefault(link.cloud_token, set()).add(Path(link.local_path))
-        chosen: set[str] = set()
-        for seq, item in sorted(self._markdown.items(), key=lambda pair: pair[1].shortcut):
-            known = established.get(item.token)
-            if (known and self._targets[seq] not in known) or item.token in chosen:
-                self.blocked.add(seq)
-            else:
-                chosen.add(item.token)
         self._markdown.clear()
+        # Decide across the complete listing, before paging, filtering or side effects.
+        # Only one direct member can own a writeable path. Two different direct
+        # members, or multiple unverified shortcuts, cannot elect one by order.
+        rows = self._db.execute("""
+            SELECT f.seq, f.token, groups.direct FROM files f JOIN (
+                SELECT token, SUM(1 - shortcut) AS direct FROM files
+                GROUP BY token HAVING COUNT(*) > 1
+            ) AS groups ON f.token = groups.token
+            WHERE groups.direct <> 1 OR f.shortcut = 1
+        """)
+        for seq, token, direct in rows:
+            self.blocked.add(seq)
+            if direct != 1:
+                self.ambiguous.add(token)
 
     def assign(self, seq: int, item: DownloadCandidate) -> DownloadCandidate:
         path = self._targets.get(seq)

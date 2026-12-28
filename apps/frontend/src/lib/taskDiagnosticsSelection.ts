@@ -1,7 +1,7 @@
 import type { SyncTaskOverview, SyncTaskRunSummary } from "../types";
 import { isTaskExecuting } from "./syncRuntime";
 
-const ACTION_RESULT_STATES = new Set(["failed", "cancelled"]);
+const ACTION_RESULT_STATES = new Set(["failed", "cancelled", "needs_review"]);
 const ACTIVE_FILE_STATUSES = new Set([
   "uploaded",
   "downloaded",
@@ -10,6 +10,9 @@ const ACTIVE_FILE_STATUSES = new Set([
   "delete_failed",
   "failed",
   "conflict",
+  "identity_review",
+  "review_required",
+  "reviewed",
   "queued",
   "creating",
   "created",
@@ -26,6 +29,7 @@ export function getTaskOverviewActionCount(overview: SyncTaskOverview): number {
     Math.max(counts.delete_pending ?? 0, status.delete_pending_files ?? 0) +
     Math.max(counts.delete_failed ?? 0, status.delete_failed_files ?? 0) +
     Math.max(counts.failed ?? 0, status.failed_files ?? 0) +
+    Math.max(counts.review ?? 0, status.review_files ?? 0) +
     Math.max(counts.conflicts ?? 0, status.conflict_files ?? 0)
   );
 }
@@ -93,7 +97,7 @@ export function resolveActiveRunSelection(options: {
 }
 
 export function hasRunActivity(run: SyncTaskRunSummary): boolean {
-  if (run.state === "running" || run.state === "failed" || run.state === "cancelled") return true;
+  if (run.state === "running" || ACTION_RESULT_STATES.has(run.state)) return true;
   if ((run.problem_count ?? 0) > 0) return true;
   const counts = run.counts;
   // Older/partial DTOs do not expose counts. Preserve their explicit server selection
@@ -105,6 +109,7 @@ export function hasRunActivity(run: SyncTaskRunSummary): boolean {
     + (counts.deleted ?? 0)
     + (counts.failed ?? 0)
     + (counts.conflicts ?? 0)
+    + (counts.review ?? 0)
     + (counts.delete_pending ?? 0)
     + (counts.delete_failed ?? 0)
   ) > 0;

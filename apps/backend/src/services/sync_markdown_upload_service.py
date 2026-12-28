@@ -19,6 +19,9 @@ from src.services.import_task_service import ImportTaskService
 from src.services.sync_link_service import SyncLinkItem, SyncLinkService
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_task_service import SyncTaskItem
+from src.services.sync_path_mode import source_task
+from src.services.review_flow import already_reviewed, review_binding
+from src.services.transcoder import DocxTranscoder
 
 UploadFileFn = Callable[..., Awaitable[None]]
 CreateCloudDocForMarkdownFn = Callable[..., Awaitable[tuple[SyncLinkItem | None, bool]]]
@@ -64,7 +67,9 @@ class SyncMarkdownUploadService:
         has_local_image_revision: HasLocalImageRevisionFn,
         has_markdown_table_render_revision: HasMarkdownTableRenderRevisionFn,
         record_event: RecordEventFn,
+        review_projector: DocxTranscoder | None = None,
     ) -> None:
+        self._review_projector = review_projector
         self._link_service = link_service
         self._doc_locks = doc_locks
         self._upload_file = upload_file
@@ -118,8 +123,17 @@ class SyncMarkdownUploadService:
                 path=str(path), status="skipped", message="协作版本处于保护状态，跳过自动上传"
             ), task)
             return
+        if already_reviewed(path, link.cloud_token if link else None):
+            return
         if link and link.review_pending:
-            raise RuntimeError("旧文档尚未核对，请在任务详情的「文件与版本」中核对")
+            event = await review_binding(
+                source_task(task), link, self._link_service, drive_service, docx_service,
+                self._review_projector,
+            )
+            if event.status == "reviewed":
+                status.skipped_files += 1
+            self._record_event(status, event, task)
+            return
         if link and link.cloud_type not in {"doc","docx","file"}:
             raise RuntimeError("已绑定的云端类型与 Markdown 不兼容")
         if link:

@@ -209,6 +209,24 @@ describe("TaskDetailPage smoke", () => {
     expect(html).not.toContain("未找到任务");
   });
 
+  it("preserves the last review counts on restart and clears them after a real success", () => {
+    const previous = { ...status };
+    const oldRun = { ...diagnostics.selected_run };
+    Object.assign(status, { state: "idle", started_at: null, finished_at: null, current_run_id: null });
+    diagnostics.selected_run.state = "needs_review";
+    diagnostics.selected_run.counts = Object.assign({}, oldRun.counts, { review: 4, protected: 1 });
+    try {
+      const render = () => renderToStaticMarkup(<TaskDetailPage taskId="task-1" onBack={vi.fn()} showcase={false} />);
+      expect(render()).toContain("上轮内容待核对 3 · 映射保护 1");
+      Object.assign(status, { state: "success", started_at: 5, finished_at: 6, review_files: 0 });
+      expect(render()).not.toContain("上轮内容待核对");
+    } finally {
+      Object.assign(status, previous);
+      delete status.review_files;
+      Object.assign(diagnostics.selected_run, oldRun);
+    }
+  });
+
   it("distinguishes an active run from the latest completed run", () => {
     expect(getRunPanelHeading("running", true)).toBe("当前运行");
     expect(getRunPanelHeading("success", true)).toBe("最近一次运行");

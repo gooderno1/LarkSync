@@ -30,8 +30,8 @@ from src.services.sync_task_check_state_service import (
 )
 
 PROBLEM_STATUSES = {"failed", "delete_failed", "conflict", "cancelled"}
-TERMINAL_STATUSES = {"success", "failed", "cancelled"}
-CURRENT_FILE_EXCLUDED_STATUSES = {"started", "success", "failed", "cancelled"}
+TERMINAL_STATUSES = {"success", "failed", "cancelled", "needs_review"}
+CURRENT_FILE_EXCLUDED_STATUSES = {"started", "success", "failed", "cancelled", "needs_review"}
 
 
 def sync_log_entry_from_record(record: SyncEventRecord) -> SyncLogEntry:
@@ -179,7 +179,9 @@ def build_run_counts(
     deleted = event_counts.get("deleted", 0)
     failed = event_counts.get("failed", 0)
     delete_failed = event_counts.get("delete_failed", 0)
-    skipped = event_counts.get("skipped", 0)
+    skipped = event_counts.get("skipped", 0) + event_counts.get("reviewed", 0)
+    protected = event_counts.get("identity_review", 0)
+    review = event_counts.get("review_required", 0) + protected
     conflicts = event_counts.get("conflict", 0)
     delete_pending = event_counts.get("delete_pending", 0)
     derived_completed = uploaded + downloaded + deleted
@@ -189,6 +191,7 @@ def build_run_counts(
         + derived_failed
         + skipped
         + conflicts
+        + review
         + delete_pending
     )
     if status is None:
@@ -202,6 +205,8 @@ def build_run_counts(
         downloaded = max(downloaded, status.downloaded_files)
         deleted = max(deleted, status.deleted_files)
         conflicts = max(conflicts, status.conflict_files)
+        review = max(review, status.review_files)
+        protected = max(protected, status.protected_files)
         delete_pending = max(delete_pending, status.delete_pending_files)
         delete_failed = max(delete_failed, status.delete_failed_files)
         total = max(status.total_files, derived_processed)
@@ -209,7 +214,7 @@ def build_run_counts(
         failed_value = max(status.failed_files, derived_failed)
         skipped_value = max(status.skipped_files, skipped)
         processed = max(
-            status.completed_files + status.failed_files + status.skipped_files,
+            status.completed_files + status.failed_files + status.skipped_files + status.review_files,
             derived_processed,
         )
     return SyncTaskDiagnosticCounts(
@@ -222,6 +227,8 @@ def build_run_counts(
         downloaded=downloaded,
         deleted=deleted,
         conflicts=conflicts,
+        review=review,
+        protected=protected,
         delete_pending=delete_pending,
         delete_failed=delete_failed,
     )
@@ -235,9 +242,15 @@ def derive_run_state(records: list[SyncEventRecord], live_status: SyncTaskStatus
             return record.status
     if any(record.status in PROBLEM_STATUSES for record in records):
         return "failed"
+    if any(record.status in {"identity_review", "review_required"} for record in records):
+        return "needs_review"
     if records:
         return "success"
     return "idle"
+
+
+def is_run_result(record: SyncEventRecord) -> bool:
+    return record.status in TERMINAL_STATUSES and (record.message or "").startswith("完成: total=")
 
 
 def build_run_summary(
@@ -249,6 +262,8 @@ def build_run_summary(
     ordered_records = sorted(records, key=lambda item: item.timestamp, reverse=True)
     event_counts: dict[str, int] = {}
     for record in ordered_records:
+        if is_run_result(record):
+            continue
         event_counts[record.status] = event_counts.get(record.status, 0) + 1
     started_record = next(
         (record for record in reversed(ordered_records) if record.status == "started"),
@@ -259,7 +274,7 @@ def build_run_summary(
         None,
     )
     last_problem = next(
-        (record for record in ordered_records if record.status in PROBLEM_STATUSES),
+        (record for record in ordered_records if record.status in PROBLEM_STATUSES and not is_run_result(record)),
         None,
     )
     counts = build_run_counts(event_counts=event_counts, status=live_status)
@@ -379,8 +394,8 @@ def run_summary_from_item(
     counts = SyncTaskDiagnosticCounts(
         total=max(item.total_files, live_status.total_files if live_status else 0),
         processed=max(
-            item.completed_files + item.failed_files + item.skipped_files,
-            live_status.completed_files + live_status.failed_files + live_status.skipped_files
+            item.completed_files + item.failed_files + item.skipped_files + item.review_files,
+            live_status.completed_files + live_status.failed_files + live_status.skipped_files + live_status.review_files
             if live_status
             else 0,
         ),
@@ -390,6 +405,8 @@ def run_summary_from_item(
         uploaded=max(item.uploaded_files, live_status.uploaded_files if live_status else 0),
         downloaded=max(item.downloaded_files, live_status.downloaded_files if live_status else 0),
         deleted=max(item.deleted_files, live_status.deleted_files if live_status else 0),
+        review=max(item.review_files, live_status.review_files if live_status else 0),
+        protected=max(item.protected_files, live_status.protected_files if live_status else 0),
         conflicts=max(item.conflict_files, live_status.conflict_files if live_status else 0),
         delete_pending=max(
             item.delete_pending_files,
@@ -504,7 +521,7 @@ def build_task_overview(
 ) -> SyncTaskOverviewResponse:
     run_summaries = run_summaries or build_run_summaries(status=status, records=records)
     latest_run = run_summaries[0] if run_summaries else None
-    processed = max(0, status.completed_files + status.failed_files + status.skipped_files)
+    processed = max(0, status.completed_files + status.failed_files + status.skipped_files + status.review_files)
     last_result = latest_run.state if latest_run else (
         status.state if status.state in TERMINAL_STATUSES else None
     )
@@ -519,6 +536,8 @@ def build_task_overview(
         completed=status.completed_files,
         failed=status.failed_files,
         skipped=status.skipped_files,
+        review=status.review_files,
+        protected=status.protected_files,
     )
     problem_count = latest_run.problem_count if latest_run else (1 if status.last_error else 0)
     return SyncTaskOverviewResponse(
@@ -651,7 +670,7 @@ async def build_task_diagnostics_response(
             order="desc",
         )
     problem_records = [
-        record for record in selected_run_records if record.status in PROBLEM_STATUSES
+        record for record in selected_run_records if record.status in PROBLEM_STATUSES and not is_run_result(record)
     ][:100]
     overview = build_task_overview(
         task=item,

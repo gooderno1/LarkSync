@@ -47,6 +47,10 @@ class SyncEventPipeline:
             status.downloaded_files += 1
         elif event.status == "deleted":
             status.deleted_files += 1
+        elif event.status in {"review_required", "identity_review"}:
+            status.review_files += 1
+            if event.status == "identity_review":
+                status.protected_files += 1
         elif event.status == "conflict":
             status.conflict_files += 1
         elif event.status == "delete_pending":

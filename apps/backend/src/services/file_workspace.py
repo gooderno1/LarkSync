@@ -29,6 +29,10 @@ class WorkspaceError(RuntimeError):
     """Safe for the local UI. Never include tokens, response bodies or URLs."""
 
 
+class IdentityChanged(WorkspaceError):
+    """Evidence is insufficient to change this mapping. Not a transfer failure."""
+
+
 class Selection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1, max_length=4096)
@@ -187,7 +191,7 @@ class FileWorkspace:
         link = await self.links.get_by_local_path(str(path))
         row = self.row(link) if link else None
         if not link or not row or row.binding != binding or row.path != relative:
-            raise WorkspaceError("文件映射已变化，请刷新列表后重新选择")
+            raise IdentityChanged("文件映射已变化，请刷新列表后重新选择")
         return BoundFile(path, relative, binding, link)
 
     async def confirm_member(self, drive: DriveService, bound: BoundFile) -> str:
@@ -199,27 +203,33 @@ class FileWorkspace:
         from src.services.path_sanitizer import sanitize_filename
 
         if bound.link.via_shortcut:
-            raise WorkspaceError("快捷方式只允许读取，不能更新或删除其指向的对象")
+            raise IdentityChanged("快捷方式只允许读取，不能更新或删除其指向的对象")
         parent = self.task.cloud_folder_token
         for name in bound.relative.split("/")[:-1]:
             matches = [
                 item.token
                 for item in await cloud_children(drive, parent)
-                if item.type == "folder" and sanitize_filename(item.name) == name
+                if item.type == "folder" and not item.shortcut_info
+                and (not item.parent_token or item.parent_token == parent)
+                and sanitize_filename(item.name) == name
             ]
             if len(matches) != 1:
-                raise WorkspaceError("无法唯一确认云端所在目录，请重新同步")
+                raise IdentityChanged("无法唯一确认云端所在目录，请重新同步")
             parent = matches[0]
         if bound.link.cloud_parent_token and parent != bound.link.cloud_parent_token:
-            raise WorkspaceError("映射的云端父目录已改变，请重新同步")
+            raise IdentityChanged("映射的云端父目录已改变，请重新同步")
         from src.services.markdown_identity import natural_path
 
         members = await cloud_children(drive, parent)
+        direct = [item for item in members if item.token == bound.link.cloud_token]
+        if len(direct) != 1:
+            raise IdentityChanged("对象在完整目录中缺失或不唯一，保留原映射")
         found = [
             item
-            for item in members
+            for item in direct
             if item.token == bound.link.cloud_token
             and item.type == bound.link.cloud_type
+            and not item.shortcut_info
             and (not item.parent_token or item.parent_token == parent)
             and (
                 item.name == bound.link.cloud_name
@@ -228,10 +238,22 @@ class FileWorkspace:
             )
         ]
         if len(found) != 1:
-            raise WorkspaceError("对象已改名、移动或不在任务目录内，未写入")
+            raise IdentityChanged("对象已改名、移动或不在任务目录内，未写入")
+        if bound.link.cloud_type in {"file", "doc", "docx"} and hasattr(self.links, "object_bindings"):
+            from src.services.markdown_identity import owner_candidates
+
+            claims = await self.links.object_bindings(self.task.id, bound.link.cloud_token)
+            if len(claims) > 1:
+                target = natural_path(bound.path, bound.link.cloud_type, found[0].name)
+                candidates = owner_candidates(
+                    [link for link in claims if link.cloud_type == bound.link.cloud_type],
+                    target, found[0].name,
+                )
+                if len(candidates) != 1 or Path(candidates[0].local_path) != bound.path:
+                    raise IdentityChanged("云端对象存在多个本地映射，当前路径不能唯一确认")
         return parent, found[0]
 
-    def project_resources(self, staged: Path, local: Path):
+    def project_resources(self, staged: Path, local: Path, *, inspect_only: bool = False):
         """Authorize a temporary conversion against its real destination before network I/O."""
         from src.core.sync_path_policy import (
             is_hidden_or_cache_relative_path,
@@ -239,6 +261,7 @@ class FileWorkspace:
         )
         from src.services.sync_path_mode import (
             allows_resource_download,
+            allows_resource_upload,
             projected_download_scope,
         )
 
@@ -256,7 +279,9 @@ class FileWorkspace:
                 return False
             if self.ignore_hidden and is_hidden_or_cache_relative_path(destination.relative_to(self.root)):
                 return False
-            return allows_resource_download(destination, self.task)
+            return allows_resource_download(destination, self.task) or (
+                inspect_only and allows_resource_upload(destination, self.task)
+            )
 
         return projected_download_scope(authorize)
 
@@ -278,10 +303,10 @@ class FileWorkspace:
 
 
 async def confirmed_member(
-    task: SyncTaskItem, link: SyncLinkItem, drive: DriveService
+    task: SyncTaskItem, link: SyncLinkItem, drive: DriveService, *, links: SyncLinkService | None = None,
 ) -> tuple[str, DriveFile]:
     """Check live membership for an existing binding without creating a missing parent."""
-    workspace = FileWorkspace(task, SyncLinkService(), ignore_hidden=False)
+    workspace = FileWorkspace(task, links or SyncLinkService(), ignore_hidden=False)
     if link.account_id != task.account_id or link.task_id != task.id:
         raise WorkspaceError("文件不属于当前账号或任务")
     relative = Path(link.local_path).relative_to(workspace.root).as_posix()

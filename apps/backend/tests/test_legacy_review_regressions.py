@@ -79,7 +79,8 @@ async def test_shortcut_must_not_replace_direct_member(tmp_path, links):
         shortcut_info={"target_type": "docx", "target_token": "id"},
     )
     result = await run(links, task(root), [shortcut])
-    assert path.read_text() == "original" and result.failed_files == 1
+    assert path.read_text() == "original" and result.failed_files == 0
+    assert result.protected_files == 1 and result.state == "needs_review"
 
 
 class Projector:
@@ -265,7 +266,8 @@ async def test_md_renamed_to_txt_no_second_path(tmp_path, links):
     )
     status = await run(links, task(root), [node("id", "B.txt", "file")])
     rows = await links.list_by_task("task")
-    assert len(rows) == 1 and not (root / "B.txt").exists() and status.failed_files > 0
+    assert len(rows) == 1 and not (root / "B.txt").exists() and status.failed_files == 0
+    assert status.protected_files == 1 and status.state == "needs_review"
 
 
 async def test_editing_alias_of_excluded_object_does_not_upload(tmp_path, links):

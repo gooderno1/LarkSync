@@ -1025,3 +1025,10 @@ def test_main_supports_workflow_run_commands(
     assert '"action": "workflow-run-show"' in show_payload
     assert prune_code == 0
     assert '"action": "workflow-run-prune"' in prune_payload
+
+
+def test_wait_task_reports_needs_review_as_finished_but_not_synchronized():
+    status = {"state": "needs_review", "finished_at": 1, "review_files": 2, "protected_files": 1}
+    result = cli.do_wait_task("http://localhost:18100", "task", timeout=0, initial_status=status)
+    assert result["finished"] and not result["sync_complete"] and not result["timed_out"]
+    assert "核对" in result["next_step"]

@@ -13,6 +13,7 @@ from src.services.transfer_guard import CreationGuard, source_for
 from src.services.import_task_service import ImportTaskService
 from src.services.sync_link_service import SyncLinkService
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
+from src.services.review_flow import already_reviewed
 from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import path_supports_direction, task_for_path, resource_scope
 
@@ -68,6 +69,8 @@ class SyncPathUploadService:
         force: bool = False,
     ) -> None:
         key = str(path)
+        if already_reviewed(path):
+            return
         if not path_supports_direction(task, path, "upload"):
             status.skipped_files += 1
             self._record_event(
@@ -150,6 +153,8 @@ class SyncPathUploadService:
         force: bool = False,
     ) -> None:
         link = await self._link_service.get_by_local_path(str(path))
+        if already_reviewed(path, link.cloud_token if link else None):
+            return
         if link and link.task_id != task.id:
             raise RuntimeError("此路径属于其他任务，未覆盖")
         signature = self._get_local_signature(source_for(path))
@@ -208,12 +213,12 @@ class SyncPathUploadService:
         async def recheck() -> None:
             if not drive_service or not link:
                 raise RuntimeError("无法确认已绑定的云端文件")
-            await confirmed_member(task,link,drive_service)
+            await confirmed_member(task, link, drive_service, links=self._link_service)
 
         if link:
             if not drive_service or not direction_allowed(task,link,"upload") or link.review_pending:
                 raise RuntimeError("当前路径或历史状态不允许更新云端原件")
-            parent_token,member = await confirmed_member(task,link,drive_service)
+            parent_token,member = await confirmed_member(task, link, drive_service, links=self._link_service)
         elif drive_service:
             parent_token = await self._resolve_cloud_parent(task, path, drive_service)
         else:

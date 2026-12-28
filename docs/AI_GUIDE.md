@@ -67,7 +67,7 @@ python scripts/larksync_cli.py check
 3. `--account-id ID auth-verify` 检查 Drive 读取；`drive-list` 分页确认云目录。验证读取不代表已验证写权限。
 4. `task-plan --spec-file task.json` 生成无写入预览，返回缺少的信息、默认值和影响范围。
 5. AI 概述具体配置，并在用户授权范围内执行 `task-create`。启用任务保存后可能立即开始同步。
-6. `task-wait` 等待结果。只在 `sync_complete: true` 时报告同步完成；未完成时保留任务 ID / run_id 并说明状态。
+6. `task-wait` 等待结果。只在 `sync_complete: true` 时报告同步完成；未完成时保留任务 ID / run_id 并说明状态。`needs_review` 表示已结束且仍有待核对项。说明 `review_files` 总数和其中 `protected_files` 数量，不要盲目重试或强制覆盖。
 
 例如：
 

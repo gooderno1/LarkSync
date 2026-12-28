@@ -73,6 +73,10 @@ function buildTaskPendingDetail(status: SyncTaskStatus | undefined, conflictCoun
   const parts: string[] = [];
   const details: string[] = [];
 
+  if (status?.review_files) {
+    parts.push(`待核对 ${status.review_files}`);
+    details.push(`含映射保护 ${status.protected_files ?? 0} 条，双方文件均保留`);
+  }
   if (queueCount > 0) {
     parts.push(`队列 ${queueCount}`);
     details.push(`队列 ${queueCount} 条表示等待上传、创建或重导入`);

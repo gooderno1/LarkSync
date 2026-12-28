@@ -12,6 +12,8 @@ from src.services.docx_revision import parse_revision, read_revision, stamp_revi
 from src.services.bitable_service import BitableService
 from src.services.docx_service import DocxService
 from src.services.drive_service import DriveNode, DriveService
+from src.services.binding_index import BindingIndex
+from src.services.review_flow import already_reviewed, reserve_for_review, review_binding
 from src.services.download_manifest import DownloadManifest
 from src.services.export_task_service import ExportTaskService
 from src.services.file_downloader import FileDownloader
@@ -32,7 +34,6 @@ from src.services.transfer_guard import fingerprint, install_download, stage_dow
 
 FlattenFoldersFn = Callable[[DriveNode], Iterable[Any]]
 FlattenFilesFn = Callable[[DriveNode], Iterable[Any]]
-BuildLinkMapFn = Callable[[list[Any], str], dict[str, Path]]
 MergeSyncedLinkMapFn = Callable[[dict[str, Path], list[SyncLinkItem]], dict[str, Path]]
 FolderCloudTokensFn = Callable[[list[Any]], set[str]]
 SyncCloudFolderLinksFn = Callable[[SyncTaskItem, list[Any]], Awaitable[None]]
@@ -81,7 +82,6 @@ class SyncDownloadOrchestrationService:
         export_extension_map: dict[str, str],
         flatten_folders: FlattenFoldersFn,
         flatten_files: FlattenFilesFn,
-        build_link_map: BuildLinkMapFn,
         merge_synced_link_map: MergeSyncedLinkMapFn,
         folder_cloud_tokens: FolderCloudTokensFn,
         sync_cloud_folder_links: SyncCloudFolderLinksFn,
@@ -111,7 +111,6 @@ class SyncDownloadOrchestrationService:
         self._export_extension_map = export_extension_map
         self._flatten_folders = flatten_folders
         self._flatten_files = flatten_files
-        self._build_link_map = build_link_map
         self._merge_synced_link_map = merge_synced_link_map
         self._folder_cloud_tokens = folder_cloud_tokens
         self._sync_cloud_folder_links = sync_cloud_folder_links
@@ -172,7 +171,8 @@ class SyncDownloadOrchestrationService:
             persisted_links = [item async for item in stream_task_links(runtime.link_service, task.id)]
             persisted_by_path = {item.local_path: item for item in persisted_links}
             manifest.plan_markdown(persisted_links)
-            known_bindings = {link.cloud_token:link for link in persisted_links if link.cloud_type!="folder"}
+            known_bindings = BindingIndex(persisted_links)
+            seen_tokens: set[str] = set()
             link_map: dict[str, Path] = {}
 
             def choose(first: DownloadCandidate, second: DownloadCandidate) -> DownloadCandidate:
@@ -181,13 +181,11 @@ class SyncDownloadOrchestrationService:
 
             blocked_count = 0
             for batch in manifest.batches():
-                link_map.update(self._build_link_map(
-                    [(node, folder) for _, node, folder in batch], task.local_path,
-                ))
                 indexed = []
                 for seq, node, folder in batch:
                     candidate = self._build_download_candidate(task, node, folder)
                     known_cloud_tokens.add(candidate.effective_token)
+                    seen_tokens.add(candidate.effective_token)
                     if not self._should_ignore_path(task, candidate.target_path):
                         indexed.append((seq, candidate))
                 enriched = await self._hydrate_export_sub_ids(
@@ -197,23 +195,43 @@ class SyncDownloadOrchestrationService:
                 for (seq, _), item in zip(indexed, enriched, strict=True):
                     natural = item.target_path
                     item=manifest.assign(seq,item)
-                    old_binding=known_bindings.get(item.effective_token)
-                    if seq in manifest.blocked or (old_binding and (
-                        Path(old_binding.local_path)!=item.target_path or old_binding.cloud_type!=item.effective_type
-                        or old_binding.via_shortcut!=bool(item.node.shortcut_info or item.node.via_shortcut)
-                        or (old_binding.cloud_parent_token and item.node.parent_token and
-                            old_binding.cloud_parent_token!=item.node.parent_token)
-                    )):
-                        known_cloud_tokens.add(item.effective_token)
-                        link_map.pop(item.effective_token,None)
-                        if path_supports_direction(task,natural,"download") and (
-                            not (selected_paths or selected_cloud_tokens) or self._matches_download_selection(
-                                item,selected_paths=selected_paths,selected_cloud_tokens=selected_cloud_tokens)
+                    if already_reviewed(item.target_path):
+                        continue
+                    if seq in manifest.blocked or not known_bindings.accepts(
+                        item.effective_token, item.target_path, item.effective_type,
+                        item.node.parent_token, bool(item.node.shortcut_info or item.node.via_shortcut),
+                    ):
+                        previous = set(known_bindings.groups.get(item.effective_token, {}))
+                        visible = {
+                            path for path in previous
+                            if not self._should_ignore_path(task, path)
+                            and (not selected_paths or str(path) in selected_paths)
+                        }
+                        if item.effective_token in manifest.ambiguous or seq not in manifest.blocked:
+                            reserve_for_review(item.target_path, item.effective_token)
+                            for path in previous:
+                                reserve_for_review(path)
+                        # A bidirectional scan can be the first and only authority
+                        # to block an upload-only binding. Report the old path
+                        # even when the new location cannot be downloaded.
+                        selected = not selected_cloud_tokens or item.effective_token in selected_cloud_tokens
+                        applicable = any(
+                            path_supports_direction(task, p, "upload")
+                            or path_supports_direction(task, p, "download")
+                            for p in visible
+                        )
+                        if selected and (
+                            applicable or (
+                                (not selected_paths or str(item.target_path) in selected_paths)
+                                and path_supports_direction(task, natural, "download")
+                            )
                         ):
+                            reported = next(iter(visible)) if len(visible) == 1 else natural
                             blocked_count += 1
-                            status.failed_files+=1
-                            status.last_error="同一云端对象已绑定其他路径，保留原映射，请核对改名或快捷方式"
-                            self._record_event(status,SyncFileEvent(path=str(natural),status="failed",message=status.last_error),None)
+                            self._record_event(status, SyncFileEvent(
+                                path=str(reported), status="identity_review",
+                                message="云端对象的路径、类型或快捷方式不能唯一确认，已保留原映射",
+                            ), None)
                         continue
                     if self._should_ignore_path(task,item.target_path):
                         continue
@@ -229,7 +247,12 @@ class SyncDownloadOrchestrationService:
                         )
                     manifest.consider(seq, item, included, choose)
                 await asyncio.sleep(0)
-            link_map = self._merge_synced_link_map(link_map, persisted_links)
+            # A rejected or ignored live path cannot be reintroduced as a stale
+            # reference. Only absent, unambiguous legacy links can fill gaps.
+            link_map = self._merge_synced_link_map(
+                link_map, [link for link in persisted_links if link.cloud_token not in seen_tokens],
+            )
+            del known_bindings, seen_tokens
             if allow_deletes:
                 await self._enqueue_cloud_missing_deletes(
                     task=task,
@@ -239,8 +262,8 @@ class SyncDownloadOrchestrationService:
                     known_cloud_tokens=known_cloud_tokens,
                 )
             del persisted_links, selected_cloud_paths
-            status.total_files = manifest.total + blocked_count
-            begin_phase("downloading", direction="download", total=status.total_files)
+            status.total_files += manifest.total + blocked_count
+            begin_phase("downloading", direction="download", total=manifest.total + blocked_count)
 
             for duplicated in manifest.candidates(duplicates=True):
                 observe_item(str(duplicated.target_path))
@@ -305,6 +328,8 @@ class SyncDownloadOrchestrationService:
         force_paths: set[str] | None,
         allow_cloud_writes: bool,
     ) -> None:
+        if already_reviewed(candidate.target_path, candidate.effective_token):
+            return
         if persisted and persisted.protected_binding:
             status.skipped_files += 1
             return
@@ -315,7 +340,6 @@ class SyncDownloadOrchestrationService:
         node = candidate.node
         effective_token = candidate.effective_token
         effective_type = candidate.effective_type
-        target_dir = candidate.target_dir
         target_path = candidate.target_path
         mtime = candidate.mtime
         forced = bool(force_paths and str(target_path) in force_paths)
@@ -380,7 +404,14 @@ class SyncDownloadOrchestrationService:
             if persisted and (persisted.cloud_token != effective_token or persisted.cloud_type != effective_type):
                 raise LocalChangeError("相同路径对应不同的云端文件，等待核对")
             if persisted and persisted.review_pending:
-                await self._verify_legacy(original_task,status,candidate,runtime,persisted,link_map)
+                event = await review_binding(
+                    original_task, persisted, runtime.link_service, runtime.drive_service,
+                    runtime.docx_service, runtime.transcoder, references=link_map,
+                    expected_member=(candidate.node.name, candidate.node.modified_time),
+                )
+                if event.status == "reviewed":
+                    status.skipped_files += 1
+                self._record_event(status, event, original_task)
                 return
             baseline = persisted.local_hash if persisted else None
             before = fingerprint(target_path)
@@ -490,35 +521,6 @@ class SyncDownloadOrchestrationService:
                 effective_token,
                 error_message,
             )
-
-    async def _verify_legacy(self, task, status, candidate, runtime, persisted, link_map) -> None:
-        import hashlib
-        from src.services.file_workspace import FileWorkspace
-        from src.services.legacy_documents import LegacyDocuments
-
-        workspace = FileWorkspace(task, runtime.link_service, ignore_hidden=False)
-        row = workspace.row(persisted)
-        if not row or not candidate.node.modified_time:
-            raise RuntimeError("旧映射缺少可核对的云端时间或路径")
-        bound = await workspace.resolve(row.path, row.binding)
-        marker = workspace.protected_storage(bound) / ".review"
-        state = hashlib.sha256(f"{row.binding}:{candidate.mtime}".encode()).hexdigest()
-        verified = False
-        # Differences require an explicit decision. Do not redownload a large document
-        # on each scheduled check. The marker can only defer work, never authorize a write.
-        if not marker.is_file() or marker.read_text("utf-8") != state:
-            report = await LegacyDocuments(workspace,runtime.docx_service,runtime.transcoder).inspect(
-                bound,link_map,action="verify",mtime=candidate.mtime,cloud_name=candidate.node.name,
-            )
-            verified = report.verified
-            if not verified:
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.write_text(state, encoding="utf-8")
-        status.skipped_files += 1
-        self._record_event(status,SyncFileEvent(
-            path=str(bound.path), status="skipped" if verified else "conflict",
-            message="旧映射内容一致，已核对云文档修订号" if verified else "旧映射存在差异，请在文件与版本中核对",
-        ), None)
 
     async def _download_document_candidate(
         self,
@@ -654,7 +656,6 @@ class SyncDownloadOrchestrationService:
     ) -> None:
         node = candidate.node
         effective_token = candidate.effective_token
-        target_dir = candidate.target_dir
         target_path = candidate.target_path
         mtime = candidate.mtime
         self._silence_path(task.id, target_path)

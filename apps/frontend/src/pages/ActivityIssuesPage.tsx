@@ -24,6 +24,10 @@ type Props = { layoutMode?: WindowLayoutMode };
 
 const EVENT_TYPE_LABELS: Record<string, string> = {
   uploaded: "上传",
+  reviewed: "已核对",
+  review_required: "内容待核对",
+  identity_review: "映射保护",
+  needs_review: "待核对",
   downloaded: "下载",
   deleted: "删除",
   delete_pending: "待删除",
@@ -100,6 +104,7 @@ function RunRow({
     `上 ${run.counts.uploaded}`,
     `下 ${run.counts.downloaded}`,
     ...deletionParts,
+    ...((run.counts.review ?? 0) > 0 ? [`待核对 ${run.counts.review}（含映射保护 ${run.counts.protected ?? 0}）`] : []),
     `异常 ${run.problem_count}`,
   ].join(" · ");
   return (

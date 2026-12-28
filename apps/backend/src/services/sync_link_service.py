@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
 
 from loguru import logger
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -94,13 +94,30 @@ class SyncLinkService:
         cloud_name: str | None = None,
         review_pending: bool | None = None,
         via_shortcut: bool | None = None,
+        expected_pending: SyncLinkItem | None = None,
     ) -> SyncLinkItem:
         session_maker = self._session_maker or get_session_maker()
         updated_at = updated_at if updated_at is not None else time.time()
         try:
             async with session_maker() as session:
                 account_id = self._account_id()
+                if expected_pending is not None:
+                    # Take the SQLite writer slot and compare the whole observed
+                    # binding in the same transaction as baseline + block changes.
+                    from src.services.file_workspace import IdentityChanged
+
+                    current = await session.execute(
+                        update(SyncLink).where(
+                            SyncLink.account_id == account_id, SyncLink.local_path == local_path,
+                            SyncLink.task_id == task_id, SyncLink.cloud_token == cloud_token,
+                            SyncLink.cloud_type == cloud_type, SyncLink.review_pending.is_(True),
+                        ).values(review_pending=True)
+                    )
+                    if current.rowcount != 1:
+                        raise IdentityChanged("提交时历史映射已变化，保留现状")
                 record = await session.get(SyncLink, (account_id, local_path))
+                if expected_pending is not None and (not record or self._to_item(record) != expected_pending):
+                    raise IdentityChanged("提交时基线已变化，保留现状")
                 if record:
                     if record.pair_role and (
                         record.cloud_token != cloud_token or record.cloud_type != cloud_type
@@ -245,6 +262,25 @@ class SyncLinkService:
         except SQLAlchemyError:
             logger.exception("同步映射读取失败，阻止重新创建: {}", local_path)
             raise
+
+    async def object_bindings(self, task_id: str, token: str) -> list[SyncLinkItem]:
+        """All historical paths for this object, within one account and task."""
+        maker = self._session_maker or get_session_maker()
+        async with maker() as session:
+            records = await session.scalars(select(SyncLink).where(
+                SyncLink.account_id == self._account_id(), SyncLink.task_id == task_id,
+                SyncLink.cloud_token == token,
+            ))
+            return [self._to_item(row) for row in records]
+
+    async def pending_reviews(self, task_id: str) -> list[SyncLinkItem]:
+        maker = self._session_maker or get_session_maker()
+        async with maker() as session:
+            rows = await session.scalars(select(SyncLink).where(
+                SyncLink.account_id == self._account_id(), SyncLink.task_id == task_id,
+                SyncLink.review_pending.is_(True),
+            ).order_by(SyncLink.local_path))
+            return [self._to_item(row) for row in rows]
 
     async def iter_local_signatures(
         self, task_id: str, *, batch_size: int = 256,

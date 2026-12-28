@@ -246,6 +246,8 @@ class SyncRun(Base):
     uploaded_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     downloaded_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     deleted_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    review_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    protected_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     conflict_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     delete_pending_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     delete_failed_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

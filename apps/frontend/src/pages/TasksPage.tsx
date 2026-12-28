@@ -91,6 +91,7 @@ function modeToneClass(mode: string): string {
 }
 
 function stateTextClass(state: string): string {
+  if (state === "needs_review") return "text-[#b45309]";
   if (state === "failed") return "text-[#e11d48]";
   if (state === "running" || state === "success") return "text-[#059669]";
   return "text-[#52657a]";
@@ -356,7 +357,8 @@ export function TasksPage({ onOpenTaskDetail, showcase }: TasksPageProps) {
                     const conflictCount = Math.max(unresolvedConflictCountByTask[task.id] || 0, st?.conflict_files ?? 0);
                     const stateKey = taskStateKey(task, st);
                     const stateLabel = stateLabels[stateKey] || stateKey;
-                    const displayStateLabel = showcaseMode && stateKey === "running" ? "运行中" : stateLabel;
+                    const displayStateLabel = showcaseMode && stateKey === "running" ? "运行中"
+                      : stateKey === "needs_review" && st?.review_files ? `待核对 ${st.review_files}` : stateLabel;
                     const health = deriveTaskHealth({
                       enabled: task.enabled,
                       state: st?.state,

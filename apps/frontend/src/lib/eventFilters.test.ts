@@ -37,6 +37,10 @@ describe("event filters", () => {
       "failed",
       "cancelled",
       "mirrored",
+      "reviewed",
+      "review_required",
+      "identity_review",
+      "needs_review",
     ]);
     expect(buildStatusParams("all")).toEqual([]);
     expect(buildStatusParams("queued")).toEqual(["queued"]);
