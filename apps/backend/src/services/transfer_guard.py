@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import tempfile
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterator
+from typing import Awaitable, Callable, Iterator
 
 from src.core.account_context import current_account_id
 from src.core.paths import data_dir
 from src.services.file_hash import calculate_file_hash
 from src.services.file_writer import FileWriter
+from src.services.upload_limits import PENDING_CREATE
 
 _source: ContextVar[tuple[Path, Path] | None] = ContextVar("upload_snapshot", default=None)
 Signature = tuple[str, int, float]
@@ -210,40 +213,109 @@ class CreationGuard:
 
     def __init__(self, task_id: str, path: Path, role: str) -> None:
         self.path = history_dir(task_id, path) / f".{role}.pending"
+        self._intent: str | None = None
 
-    def begin(self, digest: str) -> None:
-        self.path.parent.mkdir(exist_ok=True, parents=True)
+    def legacy(self) -> tuple[str, int, int] | None:
+        """Only pre-1.3.2 ordinary-file markers are eligible for historical evidence."""
+        if self.path.name != ".file.pending" or self.path.is_symlink():
+            return None
         try:
-            with self.path.open("x", encoding="ascii") as stream:
-                stream.write(digest)
+            stat = self.path.stat()
+            if stat.st_size != 64:
+                return None
+            previous = self.path.read_bytes()
+        except FileNotFoundError:
+            return None
+        if not re.fullmatch(b"[a-f0-9]{64}", previous) or _stamp(self.path.stat()) != _stamp(stat):
+            return None
+        return previous.decode("ascii"), stat.st_mtime_ns, stat.st_ino
+
+    def begin(self, digest: str, *, rejected: tuple[str, int, int] | None = None) -> None:
+        self.path.parent.mkdir(exist_ok=True, parents=True)
+        intent = f"v2:{uuid.uuid4().hex}:{digest}"
+        # Never expose a window with no pending marker when retrying an old rejection.
+        target = self.path.with_suffix(".rearming") if rejected else self.path
+        created = False
+        try:
+            with target.open("x", encoding="ascii") as stream:
+                created = True
+                stream.write(intent)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if rejected:
+                if self.legacy() != rejected:
+                    raise RuntimeError("上次创建保护记录已变化，已阻止重复创建")
+                os.replace(target, self.path)
+                created = False
+            self._intent = intent
         except FileExistsError as exc:
-            raise RuntimeError("上次创建结果未核对，已阻止重复创建，请检查云端文件与同步关系") from exc
+            raise RuntimeError(PENDING_CREATE) from exc
+        finally:
+            if rejected and created:
+                target.unlink(missing_ok=True)
+
+    @contextmanager
+    def request(self) -> Iterator[None]:
+        from src.services.file_uploader import UploadRejected
+
+        try:
+            yield
+        except UploadRejected:
+            if self._intent:
+                self.finish()
+            raise
 
     def finish(self) -> None:
+        if self._intent is not None and self.path.read_text(encoding="ascii") != self._intent:
+            raise RuntimeError("创建保护记录已更改，请先核对结果")
         self.path.unlink(missing_ok=True)
 
 
-async def publish_mirror(task_id: str, path: Path, uploader, parent: str, existing: list) -> None:
-    """Version only mirrors previously created by this binding, keeping legacy copies intact."""
+async def publish_mirror(
+    task_id: str, path: Path, uploader, parent: str, existing: list, *,
+    verify_existing: Callable[..., Awaitable[bool]] | None = None,
+) -> bool:
+    """Return whether bytes were published. Only version mirrors owned by this binding."""
     import json
 
     receipt = history_dir(task_id, path) / ".mirror.json"
     prior = json.loads(receipt.read_text(encoding="utf-8")) if receipt.exists() else {}
     token = prior.get("token")
-    if token and not any(item.token == token for item in existing):
-        raise RuntimeError("未找到已验证的镜像身份，请核对后重试")
+
+    def direct(item) -> bool:
+        return bool(
+            item.type == "file" and item.name == path.name and item.token
+            and not getattr(item, "shortcut_info", None)
+            and getattr(item, "parent_token", None) in (None, parent)
+        )
+
     guard = CreationGuard(task_id, path, "mirror")
+    if token and (
+        sum(item.token == token for item in existing) != 1
+        or not any(item.token == token and direct(item) for item in existing)
+    ):
+        raise RuntimeError("未找到已验证的镜像身份，请核对后重试")
+    if existing and not token:
+        # Equal bytes are sufficient to skip this write, never to take over another file.
+        if (
+            verify_existing and len(existing) == 1 and direct(existing[0])
+            and getattr(existing[0], "parent_token", None) == parent
+            and not guard.path.exists() and not guard.path.is_symlink() and not receipt.exists()
+        ):
+            digest, size, _ = signature(source_for(path))
+            if size and await verify_existing(existing[0].token, expected_hash=digest, expected_size=size):
+                return False
+        raise RuntimeError("存在未确认归属的同名镜像，未覆盖或创建另一份镜像")
     if not token:
         guard.begin(calculate_file_hash(source_for(path)))
-    result = await uploader.publish_snapshot(
-        source_for(path),
-        parent,
-        existing_token=token,
-        expected_hash=prior.get("sha256"),
-        expected_size=prior.get("size"),
-    )
+    with guard.request():
+        result = await uploader.publish_snapshot(
+            source_for(path),
+            parent,
+            existing_token=token,
+            expected_hash=prior.get("sha256"),
+            expected_size=prior.get("size"),
+        )
     if not token and any(item.token == result.file_token for item in existing):
         raise RuntimeError("镜像创建回执指向已有文件，已停止绑定")
     fd, tmp = tempfile.mkstemp(dir=receipt.parent)
@@ -260,6 +332,8 @@ async def publish_mirror(task_id: str, path: Path, uploader, parent: str, existi
             out.flush()
             os.fsync(out.fileno())
         os.replace(tmp, receipt)
-        guard.finish()
+        if not token:
+            guard.finish()
+        return not token or bool(result.version)
     finally:
         Path(tmp).unlink(missing_ok=True)

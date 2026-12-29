@@ -12,6 +12,7 @@ export type SyncLogResponse = {
 };
 
 export type SyncLogEntryRaw = {
+  upload_limit?: "quota" | "size" | null;
   event_id?: string | null;
   task_id: string;
   task_name: string;
@@ -40,6 +41,7 @@ export type SyncTaskDiagnosticsRaw = Omit<SyncTaskDiagnostics, "recent_events" |
 
 export function mapSyncLogEntry(item: SyncLogEntryRaw): SyncLogEntry {
   return {
+    uploadLimit: item.upload_limit,
     eventId: item.event_id ?? null,
     taskId: item.task_id,
     taskName: item.task_name,

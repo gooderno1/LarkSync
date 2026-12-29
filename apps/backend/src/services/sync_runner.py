@@ -80,8 +80,6 @@ from src.services.watcher import FileChangeEvent, WatcherService
 
 _LOCAL_IMAGE_UPLOAD_REVISION_MARKER = "#local-images-v2"
 _MARKDOWN_TABLE_RENDER_REVISION_MARKER = "#md-table-render-v10"
-_MARKDOWN_IMAGE_REF_PATTERN = re.compile(r"!\[[^\]]*]\(([^)]+)\)")
-_MARKDOWN_LINK_REF_PATTERN = re.compile(r"(?<!!)\[[^\]]*]\(([^)]+)\)")
 _HTML_IMAGE_REF_PATTERN = re.compile(
     r"""<img\b[^>]*\bsrc\s*=\s*(?P<quote>["'])(?P<src>.*?)(?P=quote)[^>]*>""",
     re.IGNORECASE | re.DOTALL,
@@ -91,7 +89,6 @@ _LEGACY_DOCX_PLACEHOLDER_MARKERS = (
     "内嵌表格（sheet_token:",
 )
 _LEGACY_DOCX_SCAN_BYTES = 262_144
-_CLOUD_MD_MIRROR_CACHE_PREFIX = "__md_mirror__"
 _LOCAL_TRASH_DIR_NAME = ".larksync_trash"
 _MD_SYNC_MODE_NATIVE = "native"
 _MD_SYNC_MODE_ENHANCED = "enhanced"
@@ -197,7 +194,6 @@ class SyncTaskRunner:
             link_service=self._link_service,
             should_ignore_path=self._should_ignore_path,
             md_mirror_folder_name=_CLOUD_MD_MIRROR_FOLDER_NAME,
-            md_mirror_cache_prefix=_CLOUD_MD_MIRROR_CACHE_PREFIX,
         )
         self._delete_sync_service = SyncDeleteSyncService(
             link_service=self._link_service,
@@ -264,6 +260,7 @@ class SyncTaskRunner:
             write_markdown=self._file_writer.write_markdown,
         )
         self._upload_orchestration_service = SyncUploadOrchestrationService(
+            requeue=lambda task_id, path: self._pending_uploads.setdefault(task_id, {}).setdefault(str(path), 0.0),
             prefill_links_from_cloud=lambda *args, **kwargs: self._prefill_links_from_cloud(*args, **kwargs),
             enqueue_missing_local_deletes=lambda *args, **kwargs: self._enqueue_missing_local_deletes(*args, **kwargs),
             iter_local_files=lambda *args, **kwargs: self._iter_local_files(*args, **kwargs),
@@ -741,13 +738,14 @@ class SyncTaskRunner:
             self._initial_upload_scanned.add(task.id)
 
         pending = self._pending_uploads.get(task.id) or {}
+        quota_wait = self._upload_orchestration_service.quota_blocked(task.account_id)
         has_pending_tombstone = await self._has_pending_tombstones(task.id)
         # 扫描和查询期间可能已有下行任务开始，避免同一任务双向并发。
         if task.id in self._running_tasks:
             return
         ready_paths: list[Path] = []
         original_times: dict[str, float] = {}
-        if pending:
+        if pending and not quota_wait:
             now = time.time()
             ready_keys = [
                 path
@@ -785,11 +783,14 @@ class SyncTaskRunner:
         keep = {str(path) for path in ready_paths} | {str(Path(link.local_path)) for link in review_items}
         for key in eligible - keep:
             pending.pop(key)
-        transfer_due = bool(ready_paths or has_pending_tombstone or task.id in self._recheck_deletes)
+        transfer_due = not quota_wait and bool(ready_paths or has_pending_tombstone or task.id in self._recheck_deletes)
         review_work = any(
             review_due(link, changed=Path(link.local_path) in changed) for link in review_items
         )
         if not transfer_due and not review_work:
+            # A suppressed transfer provides no evidence of a clean upload check.
+            if quota_wait and (pending or has_pending_tombstone or task.id in self._recheck_deletes):
+                return
             for key in eligible & keep:
                 pending.pop(key)
             if self._check_state_service is not None:
@@ -829,7 +830,10 @@ class SyncTaskRunner:
                     current = self._pending_uploads.get(task.id, {})
                     dispatch = [path for path in ready_paths
                                 if current.get(str(path)) == original_times[str(path)]]
-                    if dispatch or has_pending_tombstone or task.id in self._recheck_deletes:
+                    if (
+                        (dispatch or has_pending_tombstone or task.id in self._recheck_deletes)
+                        and not self._upload_orchestration_service.quota_blocked(task.account_id)
+                    ):
                         def claim(path: Path) -> bool:
                             # A failed prefill dispatched no writes. Leave those
                             # events queued. After dispatch retries need a receipt.
@@ -846,7 +850,7 @@ class SyncTaskRunner:
                         self._recheck_deletes.discard(task.id)
                         try:
                             await self._run_upload_paths(task, status, dispatch, claim=claim)
-                            transferred = True
+                            transferred = not status.quota_deferred
                         finally:
                             cancelled = asyncio.current_task() in self._cancelled_checks
                             if claimed_deletes and not transferred and (not cancelled or task.id in self._pending_restarts):
@@ -935,7 +939,8 @@ class SyncTaskRunner:
                         started_at=status.started_at,
                     )
                 await self._run_additive_reconciliation_if_needed(task, status)
-                await self._run_download(task, status)
+                if not status.quota_deferred:
+                    await self._run_download(task, status)
                 status.state = status.outcome()
                 status.finished_at = time.time()
             except asyncio.CancelledError:
@@ -993,6 +998,7 @@ class SyncTaskRunner:
         status.conflict_files = 0
         status.review_files = 0
         status.protected_files = 0
+        status.quota_deferred = False
         status.delete_pending_files = 0
         status.delete_failed_files = 0
         status.last_error = None
@@ -1041,9 +1047,9 @@ class SyncTaskRunner:
                 status.last_error = f"未知同步模式: {task.sync_mode}"
                 status.finished_at = time.time()
                 return
-            if task_supports_direction(task, "download"):
+            if not status.quota_deferred and task_supports_direction(task, "download"):
                 await self._run_download(task, status)
-            if task_supports_direction(task, "upload"):
+            if not status.quota_deferred and task_supports_direction(task, "upload"):
                 await self._run_upload(task, status)
             status.state = status.outcome()
             status.finished_at = time.time()
@@ -1107,6 +1113,18 @@ class SyncTaskRunner:
             preexisting_local_files: list[Path] = []
             upload_enabled = task_supports_direction(task, "upload")
             download_enabled = task_supports_direction(task, "download")
+            if (
+                upload_enabled and (status.trigger_source or "").startswith("scheduled_")
+                and self._upload_orchestration_service.quota_blocked(task.account_id)
+            ):
+                status.quota_deferred = True
+                self._record_event(status, SyncFileEvent(
+                    path=task.local_path, status="quota_deferred",
+                    message="飞书空间不足，暂缓补齐上传和删除，保留待检查状态",
+                ), task)
+                if download_enabled:
+                    await self._run_download(task, status, allow_deletes=False)
+                return
             if upload_enabled and download_enabled:
                 def collect_preexisting() -> list[Path]:
                     files = []
@@ -1128,6 +1146,8 @@ class SyncTaskRunner:
                 )
             elif upload_enabled:
                 await self._run_upload(task, status, allow_deletes=False)
+            if status.quota_deferred:
+                return
             self._record_event(
                 status,
                 SyncFileEvent(
@@ -1250,7 +1270,7 @@ class SyncTaskRunner:
                 )
             # The >48h safety pass is due until an actual sync has run.
             # A successful read-only review or a single-file override cannot consume it.
-            if advance_sync and status.state not in {"cancelled", "failed"}:
+            if advance_sync and not status.quota_deferred and status.state not in {"cancelled", "failed"}:
                 await self._mark_task_run(task)
             status.current_run_id = None
         finally:
@@ -1777,8 +1797,10 @@ class SyncTaskRunner:
 
     @staticmethod
     def _has_uploadable_markdown_images(markdown: str, base_path: str | Path | None) -> bool:
-        for match in _MARKDOWN_IMAGE_REF_PATTERN.finditer(markdown):
-            ref = _normalize_markdown_resource_ref(match.group(1))
+        from src.services.docx_markdown_asset_service import _iter_markdown_inline_resources
+
+        for item in _iter_markdown_inline_resources(markdown, image=True):
+            ref = _normalize_markdown_resource_ref(item.ref)
             if _is_uploadable_markdown_image_ref(ref, base_path):
                 return True
         for match in _HTML_IMAGE_REF_PATTERN.finditer(markdown):
@@ -1792,20 +1814,20 @@ class SyncTaskRunner:
         markdown: str,
         base_path: str | Path | None,
     ) -> str | None:
+        from src.services.docx_markdown_asset_service import _iter_markdown_inline_resources
+
         entries: list[str] = []
-        for match in _MARKDOWN_IMAGE_REF_PATTERN.finditer(markdown):
-            ref = _normalize_markdown_resource_ref(match.group(1))
-            entry = _build_local_resource_signature_entry(ref, base_path, image_only=True)
-            if entry:
-                entries.append(entry)
+        # Reuse only within this pass. A second pass must still notice a concurrent edit.
+        digests: dict[Path, str | None] = {}
+        for image in (True, False):
+            for item in _iter_markdown_inline_resources(markdown, image=image):
+                ref = _normalize_markdown_resource_ref(item.ref)
+                entry = _build_local_resource_signature_entry(ref, base_path, image_only=image, digests=digests)
+                if entry:
+                    entries.append(entry)
         for match in _HTML_IMAGE_REF_PATTERN.finditer(markdown):
             ref = (match.group("src") or "").strip()
-            entry = _build_local_resource_signature_entry(ref, base_path, image_only=True)
-            if entry:
-                entries.append(entry)
-        for match in _MARKDOWN_LINK_REF_PATTERN.finditer(markdown):
-            ref = _normalize_markdown_resource_ref(match.group(1))
-            entry = _build_local_resource_signature_entry(ref, base_path, image_only=False)
+            entry = _build_local_resource_signature_entry(ref, base_path, image_only=True, digests=digests)
             if entry:
                 entries.append(entry)
         if not entries:
@@ -1890,15 +1912,19 @@ class SyncTaskRunner:
         )
         existing = await self._list_files_all(drive_service, mirror_parent)
         same_name_files = [
-            item for item in existing if item.type == "file" and item.name == path.name
+            item for item in existing
+            if sanitize_path_segment(item.name).casefold() == path.name.casefold()
         ]
-        await publish_mirror(task.id, path, file_uploader, mirror_parent, same_name_files)
+        published = await publish_mirror(
+            task.id, path, file_uploader, mirror_parent, same_name_files,
+            verify_existing=getattr(drive_service, "matches_file", None),
+        )
         self._record_event(
             status,
             SyncFileEvent(
                 path=str(path),
-                status="mirrored",
-                message=f"MD 镜像已更新到云端目录：{_CLOUD_MD_MIRROR_FOLDER_NAME}",
+                status="mirrored" if published else "mirror_verified",
+                message=f"已核对云端 MD 镜像内容 · {_CLOUD_MD_MIRROR_FOLDER_NAME}",
             ),
             task,
         )
@@ -2879,13 +2905,30 @@ class SyncTaskRunner:
         return paths
 
     async def _prefill_links_from_cloud(
-        self, task: SyncTaskItem, drive_service: DriveService
+        self, task: SyncTaskItem, drive_service: DriveService, *, targets: list[Path] | None = None,
     ) -> None:
+        root = Path(task.local_path)
+        branches: set[Path] | None = None
+        if targets and not await self._has_pending_tombstones(task.id):
+            branches = {root}
+            for path in targets:
+                if not path.is_relative_to(root) or ".." in path.relative_to(root).parts:
+                    raise RuntimeError("上传目标不在当前任务内")
+                parent = path.parent
+                while parent != root and parent not in branches and parent.is_relative_to(root):
+                    branches.add(parent)
+                    parent = parent.parent
+            if branches == {root}:
+                # No directory ownership to establish. File membership is checked at publication.
+                return
+
+        def skip(parts: tuple[str, ...]) -> bool:
+            path = root.joinpath(*(sanitize_path_segment(part) for part in parts))
+            return (branches is not None and path not in branches) or self._should_ignore_path(task, path)
+
         tree = await drive_service.scan_folder(
             task.cloud_folder_token, name=task.name or "同步根目录",
-            skip_folder=lambda parts: self._should_ignore_path(
-                task, Path(task.local_path).joinpath(*(sanitize_path_segment(part) for part in parts)),
-            ),
+            skip_folder=skip,
         )
         folders = list(_flatten_folders(tree))
         await self._sync_cloud_folder_links(
@@ -3019,9 +3062,10 @@ def _has_markdown_table_render_revision(revision: str | None) -> bool:
 
 def _normalize_markdown_resource_ref(raw: str) -> str:
     ref = raw.strip()
+    ref = re.sub(r"""\s+(?:"[^"]*"|'[^']*'|\([^()]*\))\s*$""", "", ref)
     if ref.startswith("<") and ref.endswith(">"):
         ref = ref[1:-1].strip()
-    return re.sub(r"""\s+(?:"[^"]*"|'[^']*'|\([^()]*\))\s*$""", "", ref)
+    return ref
 
 
 def _is_uploadable_markdown_image_ref(
@@ -3077,6 +3121,7 @@ def _build_local_resource_signature_entry(
     base_path: str | Path | None,
     *,
     image_only: bool,
+    digests: dict[Path, str | None] | None = None,
 ) -> str | None:
     normalized = ref.strip()
     if not normalized:
@@ -3088,12 +3133,17 @@ def _build_local_resource_signature_entry(
     if _is_remote_or_anchor_resource(lowered):
         return None
     path = _resolve_markdown_resource_path(normalized, base_path)
+    if digests is not None and path in digests:
+        return f"{path.as_posix()}|{digests[path]}"
     from src.services.sync_path_mode import allows_resource_upload
     if not allows_resource_upload(path):
         return f"restricted:{normalized}"
     if not path.exists() or not path.is_file():
         return f"missing:{normalized}"
-    return f"{path.as_posix()}|{fingerprint(path)}"
+    digest = fingerprint(path)
+    if digests is not None:
+        digests[path] = digest
+    return f"{path.as_posix()}|{digest}"
 
 
 def _resolve_target(node: DriveNode) -> tuple[str, str]:

@@ -37,6 +37,8 @@ describe("event filters", () => {
       "failed",
       "cancelled",
       "mirrored",
+      "mirror_verified",
+      "quota_deferred",
       "reviewed",
       "review_required",
       "identity_review",

@@ -134,14 +134,16 @@ class SyncMarkdownCloudDocService:
 
         existing_tokens = await self._list_folder_tokens(drive_service, parent_token)
         source_file_token: str | None = None
-        CreationGuard(task.id, path, "docx").begin(signature(source_for(path))[0])
+        guard = CreationGuard(task.id, path, "docx")
+        guard.begin(signature(source_for(path))[0])
         try:
-            upload = await file_uploader.upload_file(
-                file_path=source_for(path),
-                parent_node=parent_token,
-                parent_type="explorer",
-                record_db=False,
-            )
+            with guard.request():
+                upload = await file_uploader.upload_file(
+                    file_path=source_for(path),
+                    parent_node=parent_token,
+                    parent_type="explorer",
+                    record_db=False,
+                )
             if upload.file_token in existing_tokens:
                 raise ImportTaskError("导入源文件身份与已有对象冲突")
             source_file_token = upload.file_token

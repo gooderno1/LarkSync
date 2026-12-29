@@ -33,11 +33,10 @@ from src.services.docx_markdown_convert_helper import (
     set_block_plain_text as _set_block_plain_text,
     strip_placeholders_from_block as _strip_placeholders_from_block,
 )
-from src.services.docx_markdown_asset_service import DocxMarkdownAssetService
+from src.services.docx_markdown_asset_service import IMAGE_SUFFIXES, DocxMarkdownAssetService
 from src.services.docx_partial_update_service import DocxPartialUpdateService
 from src.services.docx_table_runtime_service import DocxTableRuntimeService
 from src.services.feishu_client import FeishuClient
-from src.services.file_uploader import FileUploader
 from src.services.media_uploader import MediaUploader
 from src.services.transcoder import (
     DocxParser,
@@ -122,23 +121,16 @@ class DocxService:
         client: FeishuClient | None = None,
         base_url: str | None = None,
         media_uploader: MediaUploader | None = None,
-        file_uploader: FileUploader | None = None,
         image_parent_type: str = "docx_image",
-        file_parent_type: str = "docx_file",
     ) -> None:
         self._client = client or FeishuClient()
         from src.services.account_runtime import current_open_base_url
         self._base_url = (base_url or current_open_base_url()).rstrip("/")
         self._image_parent_type = image_parent_type
-        self._file_parent_type = file_parent_type
         self._media_uploader = media_uploader or MediaUploader(
             client=self._client,
             base_url=self._base_url,
             default_parent_type=image_parent_type,
-        )
-        self._file_uploader = file_uploader or FileUploader(
-            client=self._client,
-            base_url=self._base_url,
         )
         self._markdown_asset_service = DocxMarkdownAssetService(
             normalize_image_ref=_normalize_image_ref,
@@ -178,16 +170,13 @@ class DocxService:
             request_json=self._request_json,
             sanitize_block=self._sanitize_block,
             replace_image_block=self._replace_image_block,
-            replace_file_block=self._replace_file_block,
             populate_table_cells=self._populate_table_cells,
             fallback_table_block_without_code=self._fallback_table_block_without_code,
             summarize_block_types=_summarize_block_types,
             truncate_payload=_truncate_payload,
             media_uploader=self._media_uploader,
-            file_uploader=self._file_uploader,
             base_url=self._base_url,
             image_parent_type=self._image_parent_type,
-            file_parent_type=self._file_parent_type,
             service_error_cls=DocxServiceError,
         )
         self._content_write_service = DocxContentWriteService(
@@ -248,46 +237,46 @@ class DocxService:
         user_id_type: str = "open_id",
         base_path: str | Path | None = None,
     ) -> ConvertResult:
-        normalized_markdown = _normalize_markdown_for_convert(markdown)
+        from src.services.docx_references import mark_references, restore_references
+
+        operation = active_write()
+        if operation and (operation.service is not self or operation.document != document_id):
+            raise DocxServiceError("引用核验与当前文档不匹配")
+        marked, fields = mark_references(
+            markdown, Path(base_path or "."), operation.references if operation else None,
+        )
+        normalized_markdown = _normalize_markdown_for_convert(marked)
         processed_markdown, placeholders, image_paths = self._build_image_placeholders(
             normalized_markdown, base_path
         )
-        processed_markdown, file_placeholders, file_paths = self._build_file_placeholders(
-            processed_markdown, base_path
-        )
-        operation = active_write()
+        if any(path.suffix.lower() not in IMAGE_SUFFIXES for path in image_paths.values()):
+            raise DocxServiceError("图片标记指向非图片文件或未知格式，已停止转换，请改用文件链接")
         if operation and operation.task is not None:
             from src.services.sync_path_mode import allows_resource_upload
-            for attachment in (*image_paths.values(), *file_paths.values()):
+            for attachment in image_paths.values():
                 if not allows_resource_upload(attachment, operation.task):
                     raise DocxServiceError("文档引用了任务范围外或禁止上传的本地资源，已停止转换")
         logger.debug(
-            "解析 Markdown 资源: document_id={} image_placeholders={} file_placeholders={}",
+            "解析 Markdown 资源: document_id={} image_placeholders={} file_links={}",
             document_id,
             len(placeholders),
-            len(file_placeholders),
+            len(fields),
         )
         convert = await self.convert_markdown(
             processed_markdown, user_id_type=user_id_type
         )
         convert = _replace_continuation_placeholders(convert)
-        if not placeholders and not file_placeholders:
-            return _patch_table_properties(convert, processed_markdown)
-
-        convert = self._replace_placeholders_with_images(
-            convert,
-            placeholders=placeholders,
-            image_paths=image_paths,
-            file_placeholders=file_placeholders,
-            file_paths=file_paths,
-        )
-        if operation is not None:
-            for expected, actual in ((image_paths, convert.image_paths), (file_paths, convert.file_paths)):
+        if placeholders:
+            convert = self._replace_placeholders_with_images(
+                convert, placeholders=placeholders, image_paths=image_paths,
+            )
+            if operation is not None:
                 occurrences = Counter()
-                for marker, source in expected.items():
+                for marker, source in image_paths.items():
                     occurrences[source] += processed_markdown.count(marker)
-                if occurrences != Counter(actual.values()):
-                    raise DocxServiceError("文档转换丢失图片或附件占位符，停止写入")
+                if occurrences != Counter(convert.image_paths.values()):
+                    raise DocxServiceError("文档转换丢失图片占位符，停止写入")
+        restore_references(convert.blocks, fields, convert.first_level_block_ids, _extract_children_ids)
         return _patch_table_properties(convert, processed_markdown)
 
     async def list_blocks(
@@ -295,6 +284,7 @@ class DocxService:
     ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         page_token: str | None = None
+        seen: set[str] = set()
         while True:
             params = {"page_size": 200, "user_id_type": user_id_type}
             if page_token:
@@ -307,14 +297,16 @@ class DocxService:
             data = response.get("data")
             if not isinstance(data, dict):
                 raise DocxServiceError("获取块列表响应缺少 data")
-            page_items = data.get("items", [])
-            if isinstance(page_items, list):
-                items.extend(page_items)
+            page_items = data.get("items")
+            if not isinstance(page_items, list) or not all(isinstance(item, dict) for item in page_items):
+                raise DocxServiceError("文档分页内容不完整，已停止读取")
+            items.extend(page_items)
             if not data.get("has_more"):
                 break
             page_token = data.get("page_token")
-            if not page_token:
-                raise DocxServiceError("文档分页回执缺失，拒绝使用不完整的块列表")
+            if not isinstance(page_token, str) or not page_token or page_token in seen:
+                raise DocxServiceError("文档分页回执缺失或重复，拒绝使用不完整的块列表")
+            seen.add(page_token)
         return items
 
     async def delete_children(
@@ -681,21 +673,6 @@ class DocxService:
             json={"replace_image": replace_image},
         )
 
-    async def _replace_file_block(
-        self,
-        *,
-        document_id: str,
-        block_id: str,
-        token: str,
-        user_id_type: str,
-    ) -> None:
-        await self._request_json(
-            "PATCH",
-            f"{self._base_url}/open-apis/docx/v1/documents/{document_id}/blocks/{block_id}",
-            params={"document_revision_id": -1, "user_id_type": user_id_type},
-            json={"replace_file": {"token": token}},
-        )
-
     @staticmethod
     def _normalize_convert(convert: ConvertResult) -> ConvertResult:
         block_map = {block.get("block_id"): block for block in convert.blocks}
@@ -754,11 +731,6 @@ class DocxService:
         self, markdown: str, base_path: str | Path | None
     ) -> tuple[str, dict[str, str], dict[str, Path]]:
         return self._markdown_asset_service.build_image_placeholders(markdown, base_path)
-
-    def _build_file_placeholders(
-        self, markdown: str, base_path: str | Path | None
-    ) -> tuple[str, dict[str, str], dict[str, Path]]:
-        return self._markdown_asset_service.build_file_placeholders(markdown, base_path)
 
     def _resolve_html_image_path(
         self,

@@ -9,8 +9,12 @@ import type {
 } from "../types";
 import { useAccounts } from "./useAccounts";
 
+export type StorageGroup = "all" | "quota" | "size" | "other";
+export type StorageCounts = Record<StorageGroup | "related", number>;
+
 export type ProblemFilters = {
   state: string;
+  storage?: StorageGroup;
   categories: string[];
   severities: string[];
   taskId: string;
@@ -22,6 +26,7 @@ export type ProblemFilters = {
 
 type ProblemListResponse = {
   total: number;
+  storage?: StorageCounts;
   items: ProblemItem[];
 };
 
@@ -36,6 +41,7 @@ export function buildProblemQuery(filters: ProblemFilters): string {
   for (const category of filters.categories) params.append("categories", category);
   for (const severity of filters.severities) params.append("severities", severity);
   if (filters.since !== null) params.set("since", String(filters.since));
+  if (filters.storage) params.set("storage", filters.storage);
   params.set("refresh", "false");
   return `/problems?${params.toString()}`;
 }
@@ -140,6 +146,7 @@ export function useProblems(
   return {
     problems: listQuery.data?.items ?? [],
     total: listQuery.data?.total ?? 0,
+    storageCounts: listQuery.data?.storage,
     summary: summaryQuery.data,
     detail: detailQuery.data?.problem.id === selectedProblemId ? detailQuery.data : null,
     loading: listQuery.isLoading,

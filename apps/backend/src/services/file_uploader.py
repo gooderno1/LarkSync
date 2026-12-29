@@ -16,10 +16,19 @@ from src.services.file_downloader import FileDownloader
 from src.services.account_runtime import current_open_base_url
 from src.core.account_context import current_account_id
 from src.db.models import LEGACY_ACCOUNT_ID
+from src.services.upload_limits import refusal_code, refusal_message
 
 
 class FileUploadError(RuntimeError):
     pass
+
+
+class UploadRejected(FileUploadError):
+    """Only an explicit refusal before a successful create can release an intent."""
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+        super().__init__(refusal_message(code))
 
 
 @dataclass
@@ -74,6 +83,9 @@ class FileUploader:
                     # The prior write may already have reached Drive.
                     return UploadResult(existing_token, local_hash)
                 raise FileUploadError("云端内容已变化或缺少基线，未覆盖，需核对版本")
+            if local_hash == expected_hash:
+                # A mirror may be checked again during a Docx rebuild or after a failed publish.
+                return UploadResult(existing_token, local_hash)
         result = await self.upload_file(file_path, parent_node, record_db=False, existing_token=existing_token,
                                        **({'remote_name':remote_name} if remote_name else {}))
         if existing_token and (result.file_token != existing_token or not result.version):
@@ -234,6 +246,13 @@ class FileUploader:
         if self._before_commit:
             kwargs["before_retry"] = self._before_commit
         response = await self._client.request_with_retry(method, url, **kwargs)
+        if (
+            method == "POST" and response.status_code == 400
+            and url.endswith(("/files/upload_all", "/files/upload_prepare", "/files/upload_part"))
+        ):
+            code = refusal_code(response.text)
+            if code is not None:
+                raise UploadRejected(code)
         try:
             response.raise_for_status()
         except Exception as exc:

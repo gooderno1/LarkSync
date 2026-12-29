@@ -32,6 +32,8 @@ from src.core.account_context import current_account_id
 from src.db.session import get_session_maker
 from src.services.sync_path_policy import should_ignore_sync_path
 from src.services.upgrade_alerts import PENDING, SHARED, reclassify_upgrade_alerts, settle_notifications
+from src.services.storage_problems import StorageView
+from src.services.upload_limits import QUOTA, diagnostic_code
 
 
 CLASSIFIER_VERSION = "problem-classifier-v3"
@@ -1012,6 +1014,7 @@ class ProblemService:
         until: float | None = None,
         limit: int = 50,
         offset: int = 0,
+        storage: StorageView | None = None,
     ) -> tuple[int, list[ProblemItem]]:
         filters: list[object] = [ProblemRecord.account_id == self._account_id()]
         normalized_states = {part.strip() for part in state.split(",") if part.strip()}
@@ -1052,12 +1055,17 @@ class ProblemService:
             else_=0,
         )
         data_stmt = (
-            data_stmt.order_by(severity_rank.desc(), ProblemRecord.last_seen_at.desc())
+            data_stmt.order_by(severity_rank.desc(), ProblemRecord.last_seen_at.desc(), ProblemRecord.id)
             .limit(max(1, limit))
             .offset(max(0, offset))
         )
         async with self._session_maker() as session:
             total = int((await session.execute(count_stmt)).scalar_one() or 0)
+            if storage is not None:
+                condition = await storage.predicate(session, filters, total)
+                if condition is not None:
+                    data_stmt = data_stmt.where(condition)
+                total = storage.counts[storage.bucket]
             records = list((await session.execute(data_stmt)).scalars().all())
         return total, [self._to_item(record) for record in records]
 
@@ -1716,10 +1724,22 @@ class ProblemService:
         *,
         operation_hint: str | None = None,
     ) -> _Classification:
-        text = f"{status} {path} {message or ''}".lower()
+        # A folder named "scope", "upload" or "HTTP 400" is not error evidence.
+        text = f"{status} {message or ''}".lower()
         status_key = status.strip().lower()
         error_code = cls.normalize_error_code(text, status_key)
         name = cls._display_name(path)
+        limit = diagnostic_code(message or "") if status_key == "failed" else None
+        if limit is not None:
+            if limit == QUOTA:
+                return _Classification(
+                    "upload", "high", f"飞书空间不足 · {name}",
+                    "本地文件已保留。腾出空间后，定时上传会继续检查待传文件。", error_code,
+                )
+            return _Classification(
+                "upload", "high", f"单文件过大 · {name}",
+                "此文件超过飞书单文件限制。请缩小文件、拆分或调整同步范围。", error_code,
+            )
         if status_key == "failed" and (message or "").startswith("历史核对读取失败 · "):
             return _Classification("review", "medium", f"历史核对失败 · {name}", "保留双方内容，将自动重试只读核对。", error_code)
         if status_key == "conflict":

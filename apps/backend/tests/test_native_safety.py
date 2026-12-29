@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 from src.services.docx_block_create_service import DocxBlockCreateService
-from src.services.file_uploader import FileUploadError
 from src.services.sync_link_service import SyncLinkItem
 from src.services.sync_runner import SyncTaskRunner
 from src.services.sync_runner_state import SyncTaskStatus
@@ -84,16 +83,15 @@ async def test_edit_during_publication_cannot_mix_source_and_finish_stat(tmp_pat
 @pytest.mark.asyncio
 async def test_failed_attachment_propagates_instead_of_marking_doc_complete(tmp_path):
     service = object.__new__(DocxBlockCreateService)
-    service._file_uploader = SimpleNamespace(upload_file=AsyncMock(side_effect=FileUploadError("rejected")))
-    service._file_parent_type = "docx_file"
+    service._request_json = AsyncMock()
     service._service_error_cls = RuntimeError
     with pytest.raises(RuntimeError, match="附件"):
-        await service._upload_created_files(
-            created=[{"block_id": "child", "block_type": 23}],
-            file_uploads=[(0, tmp_path / "dummy.pdf")],
-            document_id="doc",
-            user_id_type="open_id",
+        await service.create_children_recursive(
+            document_id="doc", parent_block_id="root", child_ids=["child"],
+            block_map={"child": {"block_type": 23}}, children_map={}, user_id_type="open_id",
+            file_paths={"child": tmp_path / "dummy.pdf"},
         )
+    service._request_json.assert_not_awaited()
     with pytest.raises(RuntimeError, match="图片"):
         await service._upload_created_images(
             created=[], image_uploads=[(0, tmp_path / "img.png")], document_id="doc", user_id_type="open_id"

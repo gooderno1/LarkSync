@@ -49,26 +49,6 @@ class FailingMediaUploader:
         raise MediaUploadError("图片不存在")
 
 
-class StubFileUploader:
-    class _Result:
-        def __init__(self, file_token: str) -> None:
-            self.file_token = file_token
-
-    def __init__(self, file_token: str = "file-token") -> None:
-        self.file_token = file_token
-        self.calls: list[tuple[str, str, str, bool]] = []
-
-    async def upload_file(
-        self,
-        file_path,
-        parent_node: str,
-        parent_type: str = "explorer",
-        record_db: bool = True,
-    ):
-        self.calls.append((str(file_path), parent_node, parent_type, record_db))
-        return self._Result(self.file_token)
-
-
 def test_normalize_image_ref_keeps_space_path_and_strips_title() -> None:
     assert _normalize_image_ref('assets/my logo.png "title"') == "assets/my logo.png"
     assert _normalize_image_ref("<assets/my logo.png>") == "assets/my logo.png"
@@ -563,68 +543,18 @@ async def test_list_blocks_uses_safe_page_size_and_paginates() -> None:
 
 
 @pytest.mark.asyncio
-async def test_replace_document_content_uploads_local_file_link_as_file_block(tmp_path) -> None:
+async def test_unbound_legacy_asset_is_never_reposted_as_a_file_block(tmp_path) -> None:
     attachments_dir = tmp_path / "attachments"
     attachments_dir.mkdir()
-    file_path = attachments_dir / "方案.docx"
-    file_path.write_bytes(b"doc")
-    placeholder = f"[[LARKSYNC_FILE:{hashlib.sha1(str(file_path).encode('utf-8')).hexdigest()}]]"
-
-    responses = [
-        {
-            "code": 0,
-            "data": {
-                "items": [{"block_id": "root", "block_type": 1, "children": []}],
-                "has_more": False,
-            },
-        },
-        {
-            "code": 0,
-            "data": {
-                "first_level_block_ids": ["t1"],
-                "blocks": [
-                    {
-                        "block_id": "t1",
-                        "block_type": 2,
-                        "text": {"elements": [{"text_run": {"content": placeholder}}]},
-                    }
-                ],
-            },
-        },
-        {
-            "code": 0,
-            "data": {
-                "children": [
-                    {
-                        "block_id": "n1",
-                        "block_type": 33,
-                        "children": ["n1_file"],
-                    }
-                ],
-            },
-        },
-        {"code": 0, "data": {"block": {"block_id": "n1_file"}}},
-    ]
-    client = FakeClient(responses)
-    file_uploader = StubFileUploader(file_token="uploaded-file-token")
-    service = DocxService(client=client, file_uploader=file_uploader)
-
-    markdown = "[方案.docx](attachments/方案.docx)"
-    await service.replace_document_content(
-        "doc-file", markdown, base_path=tmp_path.as_posix(), update_mode="full"
-    )
-
-    assert len(file_uploader.calls) == 1
-    upload_call = file_uploader.calls[0]
-    assert Path(upload_call[0]) == tmp_path / "attachments" / "方案.docx"
-    assert upload_call[1] == "n1_file"
-    assert upload_call[2] == "docx_file"
-    assert upload_call[3] is False
-
-    patch_call = client.requests[3]
-    assert patch_call[0] == "PATCH"
-    assert patch_call[1].endswith("/open-apis/docx/v1/documents/doc-file/blocks/n1_file")
-    assert patch_call[2]["json"] == {"replace_file": {"token": "uploaded-file-token"}}
+    (attachments_dir / "方案.docx").write_bytes(b"doc")
+    root = {"block_id": "root", "block_type": 1, "children": ["old"]}
+    client = FakeClient([{"code": 0, "data": {"items": [root], "has_more": False}}])
+    service = DocxService(client=client)
+    with pytest.raises(RuntimeError, match="原件"):
+        await service.replace_document_content(
+            "doc-file", "[方案.docx](attachments/方案.docx)", base_path=tmp_path.as_posix(), update_mode="full",
+        )
+    assert [call[0] for call in client.requests] == ["GET"]
 
 
 @pytest.mark.asyncio

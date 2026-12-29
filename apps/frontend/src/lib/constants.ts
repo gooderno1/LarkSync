@@ -54,6 +54,8 @@ export const statusLabelMap: Record<string, string> = {
   success: "完成",
   cancelled: "取消",
   mirrored: "镜像",
+  mirror_verified: "镜像一致",
+  quota_deferred: "空间不足，暂缓上传",
   queued: "等待上传",
   conflict: "冲突",
   linked: "关联文档",

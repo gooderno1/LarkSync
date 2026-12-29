@@ -344,6 +344,7 @@ export type NavKey =
 export type Tone = "neutral" | "info" | "success" | "warning" | "danger";
 
 export type SyncLogEntry = {
+  uploadLimit?: "quota" | "size" | null;
   account_id?: string;
   eventId?: string | null;
   taskId: string;

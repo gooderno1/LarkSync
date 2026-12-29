@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 from src.core.config import DeletePolicy, SyncMode
 from src.services.sync_runner import SyncFileEvent, SyncTaskStatus
 from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import PathSyncRule
 from src.services.sync_runtime import SyncRuntimeSnapshot
+from src.services.upload_limits import QUOTA, diagnostic_code
 
 
 class SyncTaskCreateRequest(BaseModel):
@@ -206,6 +207,14 @@ class SyncLogEntry(BaseModel):
     path: str
     message: str | None = None
     run_id: str | None = None
+
+    @computed_field
+    @property
+    def upload_limit(self) -> Literal["quota", "size"] | None:
+        code = diagnostic_code(self.message or "") if self.status == "failed" else None
+        if code is None:
+            return None
+        return "quota" if code == QUOTA else "size"
 
 
 class SyncTaskRunSummaryResponse(BaseModel):

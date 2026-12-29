@@ -7,6 +7,7 @@ import {
   classifyEventProblem,
 } from "./eventManagement";
 import type { SyncLogEntry } from "../types";
+import { mapSyncLogEntry } from "./logCenter";
 
 function event(overrides: Partial<SyncLogEntry>): SyncLogEntry {
   return {
@@ -22,6 +23,18 @@ function event(overrides: Partial<SyncLogEntry>): SyncLogEntry {
 }
 
 describe("event management helpers", () => {
+  it("distinguishes storage refusals from file limits and generic failures", () => {
+    const raw = { task_id: "a", task_name: "t", status: "failed", timestamp: 10, path: "权限/1061101" };
+    const quota = classifyEventProblem(mapSyncLogEntry({ ...raw, upload_limit: "quota" }));
+    expect(quota.title).toContain("空间不足");
+    expect(quota.recommendedAction).toContain("重试");
+    const size = classifyEventProblem(mapSyncLogEntry({ ...raw, upload_limit: "size" }));
+    expect(size.title).toContain("单文件");
+    expect(size.recommendedAction).toContain("拆分");
+    expect(classifyEventProblem(mapSyncLogEntry(raw)).key).toBe("sync_failed");
+    expect(classifyEventProblem(event({ status: "quota_deferred" })).needsAction).toBe(false);
+  });
+
   it("explains enhanced markdown mirror folder permission failures", () => {
     const problem = classifyEventProblem(event({
       message: "创建云端文件夹失败: forbidden. (name=_LarkSync_MD_Mirror)",

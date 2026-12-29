@@ -5,7 +5,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
+
+if TYPE_CHECKING:
+    from src.services.docx_references import ReferencePlan
 
 
 def parse_revision(value: str | None) -> int | None:
@@ -25,6 +28,7 @@ class DocumentWrite:
     document: str
     revision: int | None
     task: Any = None
+    references: ReferencePlan | None = None
 
     async def verify(self) -> None:
         if self.revision and await self.service.read_revision(self.document) != self.revision:
@@ -52,13 +56,14 @@ async def read_revision(service: Any, document: str) -> int | None:
 
 @asynccontextmanager
 async def write_session(
-    service: Any, document: str, baseline: str | None, *, task: Any = None
+    service: Any, document: str, baseline: str | None, *, task: Any = None,
+    references: ReferencePlan | None = None,
 ) -> AsyncIterator[DocumentWrite]:
     current = await read_revision(service, document)
     expected = parse_revision(baseline)
     if expected and current != expected:
         raise RuntimeError("云文档版本不同于已同步版本，请先检查云端修改")
-    guard = DocumentWrite(service, document, current, task)
+    guard = DocumentWrite(service, document, current, task, references)
     marker = _active.set(guard)
     try:
         yield guard

@@ -3,7 +3,11 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
+from contextlib import aclosing, nullcontext
 from pathlib import Path
+from typing import AsyncContextManager, AsyncIterator
+
+import httpx
 
 from src.services.feishu_client import FeishuClient
 from src.services.file_writer import FileWriter
@@ -14,6 +18,21 @@ from src.services.account_runtime import current_open_base_url
 # Zero is an unobserved server timestamp, never the workstation clock. Only a
 # publication verified by reading back its bytes carries this provenance.
 PUBLISHED_FILE = "published-file:"
+
+
+def _verification_chunks(response: httpx.Response) -> AsyncContextManager[AsyncIterator[bytes]]:
+    # An oversize check may exit after one chunk. Own the unencoded transport iterator
+    # so nested response generators do not outlive this check. The response itself
+    # still belongs to the client's stream context. Encoded bodies require HTTPX decoding.
+    if (
+        isinstance(response, httpx.Response) and isinstance(response.stream, httpx.AsyncByteStream)
+        and not response.is_stream_consumed and not response.is_closed
+        and not response.headers.get("content-encoding")
+    ):
+        iterator = aiter(response.stream)
+    else:
+        iterator = response.aiter_bytes(chunk_size=64 * 1024)
+    return aclosing(iterator) if hasattr(iterator, "aclose") else nullcontext(iterator)
 
 
 class FileDownloader:
@@ -78,11 +97,12 @@ class FileDownloader:
                 raise RuntimeError(f"文件核验下载失败: HTTP {response.status_code}")
             hasher = hashlib.sha256()
             size = 0
-            async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
-                size += len(chunk)
-                if expected_size is not None and size > expected_size:
-                    return False
-                hasher.update(chunk)
+            async with _verification_chunks(response) as chunks:
+                async for chunk in chunks:
+                    size += len(chunk)
+                    if expected_size is not None and size > expected_size:
+                        return False
+                    hasher.update(chunk)
             if (expected_size is not None and size != expected_size) or hasher.hexdigest() != expected_hash:
                 return False
         return not expected_version or await head_matches()
@@ -105,8 +125,9 @@ class FileDownloader:
                 temp = Path(name)
                 try:
                     with os.fdopen(fd, "wb") as output:
-                        async for chunk in response.aiter_bytes(chunk_size=128 * 1024):
-                            output.write(chunk)
+                        async with aclosing(response.aiter_bytes(chunk_size=128 * 1024)) as chunks:
+                            async for chunk in chunks:
+                                output.write(chunk)
                         if (response.headers.get("content-length") and not response.headers.get("content-encoding")
                                 and output.tell() != int(response.headers["content-length"])):
                             raise OSError("文件下载不完整")

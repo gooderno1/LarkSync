@@ -2,6 +2,8 @@ import { statusLabelMap } from "./constants";
 import type { SyncLogEntry, Tone } from "../types";
 
 export type EventProblemKey =
+  | "storage_quota"
+  | "file_size_limit"
   | "mirror_folder_forbidden"
   | "docx_block_write_forbidden"
   | "sync_permission_forbidden"
@@ -74,6 +76,28 @@ const NEEDS_ATTENTION_STATUSES = new Set([
 ]);
 
 const PROBLEM_META: Record<EventProblemKey, EventProblemMeta> = {
+  storage_quota: {
+    key: "storage_quota",
+    title: "飞书空间不足",
+    shortLabel: "空间不足",
+    tone: "danger",
+    priority: 98,
+    needsAction: true,
+    summary: "飞书拒绝了本次上传，本地文件已保留。",
+    cause: "账号可用容量不足，当前批次后续文件暂缓上传。",
+    recommendedAction: "先释放飞书空间或扩容。定时上传会间隔重试，无需逐条操作。",
+  },
+  file_size_limit: {
+    key: "file_size_limit",
+    title: "超过飞书单文件限制",
+    shortLabel: "单文件过大",
+    tone: "danger",
+    priority: 96,
+    needsAction: true,
+    summary: "飞书拒绝了这个文件，其他文件可以继续上传。",
+    cause: "文件超过单个文件的大小限制，释放总空间无法解决。",
+    recommendedAction: "保留原件，另行压缩、拆分或调整同步范围。忽略问题只影响提醒。",
+  },
   mirror_folder_forbidden: {
     key: "mirror_folder_forbidden",
     title: "权限禁止：云端镜像目录创建失败",
@@ -202,7 +226,7 @@ function normalize(value: string | null | undefined): string {
 }
 
 function eventText(entry: SyncLogEntry): string {
-  return `${entry.status} ${entry.path || ""} ${entry.message || ""}`.toLowerCase();
+  return `${entry.status} ${entry.message || ""}`.toLowerCase();
 }
 
 function isForbidden(text: string): boolean {
@@ -230,6 +254,8 @@ export function classifyEventProblem(entry: SyncLogEntry): EventProblemMeta {
   }
 
   if (status === "failed") {
+    if (entry.uploadLimit === "quota") return PROBLEM_META.storage_quota;
+    if (entry.uploadLimit === "size") return PROBLEM_META.file_size_limit;
     if (
       text.includes("_larksync_md_mirror") ||
       (text.includes("创建云端文件夹失败") && isForbidden(text))

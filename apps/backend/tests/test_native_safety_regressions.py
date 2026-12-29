@@ -298,10 +298,26 @@ async def test_first_import_with_attachment_not_confirmed_without_upload(tmp_pat
     runner._resolve_cloud_parent = AsyncMock(return_value="folder")
     runner._sync_markdown_mirror_copy = AsyncMock()
     status = SyncTaskStatus("sync")
-    await runner._upload_markdown(
-        make_task(tmp_path), status, p, doc, FakeFileUploader(), FakeDriveService([]), None, create_document=True
+    with pytest.raises(RuntimeError, match="原件"):
+        await runner._upload_markdown(
+            make_task(tmp_path), status, p, doc, FakeFileUploader(), FakeDriveService([]), None, create_document=True
+        )
+    runner._create_cloud_doc_for_markdown.assert_not_awaited()
+    assert not doc.replace_calls and not status.completed_files
+
+
+def bind_reference(links, path, parent="folder"):
+    links.links[str(path)] = SyncLinkItem(
+        str(path), "ref", "file", "sync", 1, parent, local_hash=digest(path.read_bytes()),
+        local_size=path.stat().st_size, cloud_name=path.name,
     )
-    assert doc.replace_calls or not status.completed_files
+    item = DriveFile(token="ref", type="file", name=path.name, url="https://example.feishu.cn/file/ref")
+    folder = DriveFile(token="sub", type="folder", name=path.parent.name)
+    pages = {"folder": [item]} if parent == "folder" else {"folder": [folder], parent: [item]}
+    return N(
+        list_files=AsyncMock(side_effect=lambda token, **kw: DriveFileList(files=pages[token])),
+        matches_file=AsyncMock(return_value=True),
+    )
 
 
 async def test_unchanged_body_changed_resource_not_recorded_without_update(tmp_path):
@@ -337,8 +353,9 @@ async def test_unchanged_body_changed_resource_not_recorded_without_update(tmp_p
     task = make_task(tmp_path)
     task.update_mode = "auto"
     status = SyncTaskStatus("sync")
+    drive = bind_reference(links, q)
     with pytest.raises(RuntimeError,match="未取得新修订"):
-        await runner._upload_markdown(task, status, p, doc, FakeFileUploader(), FakeDriveService([]), None)
+        await runner._upload_markdown(task, status, p, doc, FakeFileUploader(), drive, None)
     assert (doc.replace_calls or doc.inserted_blocks) and not status.completed_files
     assert links.links[str(p)].cloud_revision=="doc@1|r=10"
 
@@ -354,6 +371,7 @@ async def test_wrong_first_mirror_receipt_not_adopted(tmp_path):
     except RuntimeError:
         pass
     assert not (history_dir("sync", path) / ".mirror.json").exists()
+    sender.publish_snapshot.assert_not_awaited()
 
 
 @pytest.mark.parametrize("missing", ["image", "file", "block"])
@@ -504,49 +522,23 @@ async def test_cross_resource_task_policy(tmp_path, protection):
     r._resolve_cloud_parent = AsyncMock(return_value="folder")
     r._sync_markdown_mirror_copy = AsyncMock()
     r._fetch_linked_cloud_mtime = AsyncMock(return_value=1)
+    from test_docx_file_references import MemoryDocx, converted_links
+
+    client = MemoryDocx()
+    doc = DocxService(client=client)
+    drive = bind_reference(links, q, "sub")
     uploads = FakeFileUploader()
-    revision = 10
-
-    async def req(method, url, **kw):
-        nonlocal revision
-        if method == "GET" and url.endswith("/doc"):
-            data = {"document": {"document_id": "doc", "revision_id": revision}}
-        elif method == "GET" and url.endswith("/blocks"):
-            data = {"items": [{"block_type": 1, "block_id": "doc", "children": []}]}
-        elif method == "POST" and url.endswith("/convert"):
-            data = {
-                "first_level_block_ids": ["a"],
-                "blocks": [
-                    {
-                        "block_id": "a",
-                        "block_type": 2,
-                        "text": {"elements": [{"text_run": {"content": kw["json"]["content"]}}]},
-                    }
-                ],
-            }
-        elif method == "POST" and url.endswith("/children"):
-            revision += 1
-            data = {"document_revision_id": revision, "children": [{"block_id": "created", "block_type": 23}]}
-        elif method == "PATCH" and url.endswith("/created"):
-            revision += 1
-            data = {"document_revision_id": revision}
-        else:
-            raise AssertionError((method, url))
-        return N(raise_for_status=lambda: None, json=lambda: dict(code=0, data=data))
-
-    doc = DocxService(
-        client=N(request_with_retry=req), file_uploader=uploads, base_url="https://example.invalid"
-    )
-    seen = uploads.calls
     status = SyncTaskStatus("sync")
-    try:
-        await r._upload_path(task, status, p, doc, FakeFileUploader(), FakeDriveService([]), None)
-    except RuntimeError:
-        pass
     if protection == "allowed":
-        assert seen and status.completed_files
+        await r._upload_path(task, status, p, doc, uploads, drive, None)
+        assert status.completed_files == 1
+        assert converted_links(client.rows) == [("attachment", "https://example.feishu.cn/file/ref")]
     else:
-        assert not seen and not status.completed_files
+        with pytest.raises(RuntimeError):
+            await r._upload_path(task, status, p, doc, uploads, drive, None)
+        assert not client.actions and not status.completed_files
+        drive.matches_file.assert_not_awaited()
+    assert not uploads.calls
 
 
 async def test_partial_body_edit_and_changed_attachment_not_same_block(tmp_path):
@@ -587,15 +579,10 @@ async def test_partial_body_edit_and_changed_attachment_not_same_block(tmp_path)
     task = make_task(tmp_path)
     task.update_mode = "partial"
     status = SyncTaskStatus("sync")
-    try:
-        await runner._upload_markdown(task, status, p, doc, FakeFileUploader(), FakeDriveService([]), None)
-    except RuntimeError:
-        pass
-    assert (
-        not status.completed_files
-        or doc.replace_calls
-        or any("a.pdf" in text for text, idx in doc.inserted_blocks)
-    )
+    drive = bind_reference(links, q)
+    with pytest.raises(RuntimeError, match="局部更新"):
+        await runner._upload_markdown(task, status, p, doc, FakeFileUploader(), drive, None)
+    assert not status.completed_files and not doc.replace_calls and not doc.inserted_blocks
 
 
 async def test_ambiguous_subfolder_listing_cannot_create_new_folder(tmp_path):

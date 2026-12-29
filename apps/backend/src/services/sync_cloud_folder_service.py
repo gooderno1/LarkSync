@@ -10,6 +10,7 @@ from typing import Callable
 from loguru import logger
 
 from src.services.drive_service import DriveFile, DriveService
+from src.services.path_sanitizer import sanitize_path_segment
 from src.services.sync_link_service import SyncLinkService
 from src.services.sync_task_service import SyncTaskItem
 
@@ -25,12 +26,10 @@ class SyncCloudFolderService:
         link_service: SyncLinkService,
         should_ignore_path: ShouldIgnorePath,
         md_mirror_folder_name: str,
-        md_mirror_cache_prefix: str,
     ) -> None:
         self._link_service = link_service
         self._should_ignore_path = should_ignore_path
         self._md_mirror_folder_name = md_mirror_folder_name
-        self._md_mirror_cache_prefix = md_mirror_cache_prefix
         self._cache: dict[tuple[str, str], str] = {}
 
     @property
@@ -40,120 +39,59 @@ class SyncCloudFolderService:
     def replace_cache(self, cache: dict[tuple[str, str], str]) -> None:
         self._cache = dict(cache)
 
-    async def find_md_mirror_parent_no_create(
-        self,
-        *,
-        task: SyncTaskItem,
-        path: Path,
-        drive_service: DriveService,
+    async def _mirror_folder(
+        self, task: SyncTaskItem, drive_service: DriveService, *, path: Path | None = None, create: bool,
     ) -> str | None:
-        root_token = await self.find_md_mirror_root_no_create(task, drive_service)
-        if not root_token:
-            return None
-        try:
-            relative = path.relative_to(Path(task.local_path))
-        except ValueError:
-            return root_token
+        # Check the path before even creating the mirror root. Folder names (including
+        # "root") never identify cached locations from a previous upload or task.
+        parts = ()
+        if path is not None:
+            try:
+                relative = path.relative_to(Path(task.local_path))
+            except ValueError as exc:
+                raise RuntimeError("镜像不属于当前任务，未上传") from exc
+            if not relative.name or ".." in relative.parts:
+                raise RuntimeError("镜像路径无效，未上传")
+            parts = relative.parent.parts
+        parent = task.cloud_folder_token
+        seen = {parent}
+        for name in (self._md_mirror_folder_name, *parts):
+            token = await self.find_subfolder(drive_service, parent, name)
+            if not token:
+                if not create:
+                    return None
+                token = await drive_service.create_folder(parent, name)
+            if not token or token in seen:
+                raise RuntimeError("无法核对镜像目录层级，未上传")
+            seen.add(token)
+            parent = token
+        return parent
 
-        parent_parts = relative.parent.parts
-        if not parent_parts or parent_parts == (".",):
-            return root_token
-
-        current_token = root_token
-        accumulated = ""
-        for part in parent_parts:
-            accumulated = f"{accumulated}/{part}" if accumulated else part
-            cache_key = (task.id, f"{self._md_mirror_cache_prefix}/{accumulated}")
-            cached = self._cache.get(cache_key)
-            if cached:
-                current_token = cached
-                continue
-            existing_token = await self.find_subfolder(drive_service, current_token, part)
-            if not existing_token:
-                return None
-            self._cache[cache_key] = existing_token
-            current_token = existing_token
-        return current_token
+    async def find_md_mirror_parent_no_create(
+        self, *, task: SyncTaskItem, path: Path, drive_service: DriveService,
+    ) -> str | None:
+        return await self._mirror_folder(task, drive_service, path=path, create=False)
 
     async def find_md_mirror_root_no_create(
-        self, task: SyncTaskItem, drive_service: DriveService
+        self, task: SyncTaskItem, drive_service: DriveService,
     ) -> str | None:
-        cache_key = (task.id, f"{self._md_mirror_cache_prefix}/root")
-        cached = self._cache.get(cache_key)
-        if cached:
-            return cached
-        existing = await self.find_subfolder(
-            drive_service, task.cloud_folder_token, self._md_mirror_folder_name
-        )
-        if not existing:
-            return None
-        self._cache[cache_key] = existing
-        return existing
+        return await self._mirror_folder(task, drive_service, create=False)
 
     async def resolve_md_mirror_parent(
-        self,
-        *,
-        task: SyncTaskItem,
-        path: Path,
-        drive_service: DriveService,
+        self, *, task: SyncTaskItem, path: Path, drive_service: DriveService,
     ) -> str:
-        root_token = await self.ensure_md_mirror_root(task, drive_service)
-        try:
-            relative = path.relative_to(Path(task.local_path))
-        except ValueError:
-            return root_token
-
-        parent_parts = relative.parent.parts
-        if not parent_parts or parent_parts == (".",):
-            return root_token
-
-        current_token = root_token
-        accumulated = ""
-        for part in parent_parts:
-            accumulated = f"{accumulated}/{part}" if accumulated else part
-            cache_key = (task.id, f"{self._md_mirror_cache_prefix}/{accumulated}")
-            if cache_key in self._cache:
-                current_token = self._cache[cache_key]
-                continue
-            existing_token = await self.find_subfolder(drive_service, current_token, part)
-            if existing_token:
-                self._cache[cache_key] = existing_token
-                current_token = existing_token
-                continue
-            new_token = await drive_service.create_folder(current_token, part)
-            self._cache[cache_key] = new_token
-            current_token = new_token
-            logger.info(
-                "创建云端 MD 镜像子目录: task_id={} path={} token={}",
-                task.id,
-                accumulated,
-                new_token,
-            )
-        return current_token
+        token = await self._mirror_folder(task, drive_service, path=path, create=True)
+        if not token:
+            raise RuntimeError("未取得镜像目录")
+        return token
 
     async def ensure_md_mirror_root(
-        self, task: SyncTaskItem, drive_service: DriveService
+        self, task: SyncTaskItem, drive_service: DriveService,
     ) -> str:
-        cache_key = (task.id, f"{self._md_mirror_cache_prefix}/root")
-        cached = self._cache.get(cache_key)
-        if cached:
-            return cached
-        existing = await self.find_subfolder(
-            drive_service, task.cloud_folder_token, self._md_mirror_folder_name
-        )
-        if existing:
-            self._cache[cache_key] = existing
-            return existing
-        created = await drive_service.create_folder(
-            task.cloud_folder_token, self._md_mirror_folder_name
-        )
-        self._cache[cache_key] = created
-        logger.info(
-            "创建云端 MD 镜像根目录: task_id={} token={}",
-            task.id,
-            created,
-        )
-        return created
+        token = await self._mirror_folder(task, drive_service, create=True)
+        if not token:
+            raise RuntimeError("未取得镜像根目录")
+        return token
 
     async def resolve_cloud_parent(
         self,
@@ -163,8 +101,10 @@ class SyncCloudFolderService:
     ) -> str:
         try:
             relative = path.relative_to(Path(task.local_path))
-        except ValueError:
-            return task.cloud_folder_token
+        except ValueError as exc:
+            raise RuntimeError("上传目标不属于当前任务") from exc
+        if ".." in relative.parts:
+            raise RuntimeError("上传路径包含越级目录")
 
         parent_parts = relative.parent.parts
         if not parent_parts or parent_parts == (".",):
@@ -176,20 +116,21 @@ class SyncCloudFolderService:
             accumulated = f"{accumulated}/{part}" if accumulated else part
             cache_key = (task.id, accumulated)
             parent_token = current_token
-            if cache_key in self._cache:
-                current_token = self._cache[cache_key]
-                await self.link_local_folder(
-                    task=task,
-                    relative_folder=Path(accumulated),
-                    cloud_token=current_token,
-                    cloud_parent_token=parent_token,
-                )
-                continue
-
+            # A past location cannot prove current membership or authorize a recreation.
+            previous = await self._link_service.get_by_local_path(str(Path(task.local_path) / accumulated))
             existing_token = await self.find_subfolder(drive_service, current_token, part)
+            if previous and (
+                previous.account_id != task.account_id or previous.task_id != task.id
+                or previous.cloud_type != "folder" or previous.via_shortcut
+                or previous.cloud_token != existing_token
+                or (previous.cloud_parent_token and previous.cloud_parent_token != parent_token)
+            ):
+                raise RuntimeError("上级目录与已确认映射不符，未创建或重新绑定")
             if existing_token:
                 self._cache[cache_key] = existing_token
                 current_token = existing_token
+                if previous:
+                    continue
                 await self.link_local_folder(
                     task=task,
                     relative_folder=Path(accumulated),
@@ -243,11 +184,23 @@ class SyncCloudFolderService:
         name: str,
     ) -> str | None:
         expected_name = (name or "").strip().casefold()
-        matches = [item.token for item in await self.list_files_all(drive_service, parent_token)
-                   if item.type == "folder" and (item.name or "").strip().casefold() == expected_name]
+        entries = await self.list_files_all(drive_service, parent_token)
+        matches = [
+            item for item in entries if item.type in {"folder", "shortcut"}
+            and sanitize_path_segment(item.name).strip().casefold() == expected_name
+        ]
         if len(matches) > 1:
             raise RuntimeError("存在多个同名子目录，无法确定上传目标")
-        return matches[0] if matches else None
+        if not matches:
+            return None
+        found = matches[0]
+        if (
+            not found.token or found.token == parent_token or found.type != "folder" or found.shortcut_info
+            or (found.parent_token and found.parent_token != parent_token)
+            or sum(item.token == found.token for item in entries) != 1
+        ):
+            raise RuntimeError("子目录身份有歧义，不能通过快捷方式或重复入口上传")
+        return found.token
 
     async def list_folder_tokens(
         self, drive_service: DriveService, folder_token: str

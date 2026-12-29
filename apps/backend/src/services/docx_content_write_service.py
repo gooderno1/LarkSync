@@ -6,6 +6,8 @@ from typing import Any, Awaitable, Callable, Iterable
 
 from loguru import logger
 
+from src.services.docx_revision import active_write
+
 ListBlocksFn = Callable[..., Awaitable[list[dict[str, Any]]]]
 FindRootBlockFn = Callable[[Iterable[dict[str, Any]]], dict[str, Any] | None]
 ConvertMarkdownWithImagesFn = Callable[..., Awaitable[Any]]
@@ -105,7 +107,9 @@ class DocxContentWriteService:
             update_mode = "auto"
 
         partial_applied = False
-        if update_mode in {"auto", "partial"} and children:
+        session = active_write()
+        with_files = bool(session and session.references and session.references.originals)
+        if update_mode in {"auto", "partial"} and children and not with_files:
             partial_applied = await self._apply_partial_update(
                 document_id=document_id,
                 root_block_id=root_block["block_id"],
@@ -128,6 +132,7 @@ class DocxContentWriteService:
                 convert=convert,
                 user_id_type=user_id_type,
                 current_root_children_count=remaining_old_children,
+                current_children=children,
             )
             if not ok:
                 raise self._service_error_cls("创建块失败，已中止替换")
@@ -164,7 +169,17 @@ class DocxContentWriteService:
         user_id_type: str,
         insert_index: int = -1,
         current_root_children_count: int | None = None,
+        current_children: list[str] | None = None,
     ) -> bool:
+        session = active_write()
+        plan = session.references if session else None
+        if plan and plan.originals and current_children is None:
+            initial = await self._list_blocks(document_id, user_id_type=user_id_type)
+            parent = next((b for b in initial if b.get("block_id") == root_block_id), None)
+            if not parent:
+                raise self._service_error_cls("未找到目标块，已停止插入")
+            current_children = list(parent.get("children") or [])
+            current_root_children_count = len(current_children)
         if current_root_children_count is None:
             current_root_children_count = await self._resolve_root_children_count(
                 document_id=document_id,
@@ -194,6 +209,8 @@ class DocxContentWriteService:
             error_flag=error_flag,
         )
         if error_flag["error"]:
+            if plan and plan.originals:
+                raise self._service_error_cls("插入结果不明确，已保留原内容，请核对云端版本")
             await self._rollback_failed_root_insert(
                 document_id=document_id,
                 root_block_id=root_block_id,
@@ -202,6 +219,25 @@ class DocxContentWriteService:
                 insert_index=insert_index,
             )
             return False
+        if plan and plan.originals:
+            from src.services.docx_references import verified_insertion
+
+            previous = current_children or []
+            start = len(previous) if insert_index < 0 else insert_index
+            end = start + len(convert.first_level_block_ids)
+            written = await self._list_blocks(document_id, user_id_type=user_id_type)
+            root = next((block for block in written if block.get("block_id") == root_block_id), None)
+            actual = list((root or {}).get("children") or [])
+            if (
+                not root or len(set(actual)) != len(actual) or end > len(actual)
+                or actual[:start] + actual[end:] != previous
+            ):
+                raise self._service_error_cls("回读新增块与预期不符，未删除原内容")
+            verified_insertion(
+                convert.blocks, convert.first_level_block_ids, written, actual[start:end], self._extract_children_ids,
+            )
+            await plan.recheck()
+            await session.verify()
         return True
 
     async def insert_markdown_block(

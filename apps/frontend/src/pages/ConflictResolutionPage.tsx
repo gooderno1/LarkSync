@@ -4,7 +4,7 @@ import { StatusPill } from "../components/StatusPill";
 import { ConflictResolutionShowcasePage } from "../components/showcase/RemainingPagesShowcase";
 import { confirm } from "../components/ui/confirm-dialog";
 import { useToast } from "../components/ui/toast";
-import { useProblems } from "../hooks/useProblems";
+import { useProblems, type StorageCounts, type StorageGroup } from "../hooks/useProblems";
 import { useRemainingPagesShowcase } from "../lib/remainingPagesShowcase";
 import { useTasks } from "../hooks/useTasks";
 import { useWindowLayoutMode } from "../hooks/useWindowLayoutMode";
@@ -267,6 +267,43 @@ function ProblemActions({
   );
 }
 
+function StorageGroups({ counts, active, onChange }: {
+  counts: StorageCounts;
+  active: StorageGroup;
+  onChange: (group: StorageGroup) => void;
+}) {
+  if (!counts.quota && !counts.size && (active === "other" || active === "all")) return null;
+  const advice = active === "size"
+    ? "释放总空间无法解决单文件限制。请缩小文件、拆分或调整同步范围。"
+    : counts.quota
+      ? "请先释放飞书空间。定时上传会间隔重试，无需逐条确认。"
+      : "单文件过大需要单独处理。";
+  const options: [StorageGroup, string, string][] = [
+    ["other", "其他问题", " 条"],
+    ["quota", "空间不足", " 个文件"],
+    ["size", "单文件过大", " 个文件"],
+    ["all", "全部记录", " 条"],
+  ];
+  return (
+    <section aria-label="按上传限制查看" className="shrink-0 rounded-xl border border-[#d7e4f5] bg-white p-2">
+      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+        {options.map(([key, label, unit]) => (
+          <button key={key} type="button" aria-pressed={active === key} onClick={() => onChange(key)}
+            className={cn("flex min-h-9 flex-wrap items-center justify-between gap-x-2 rounded-lg border px-3 py-1.5 text-xs font-semibold",
+              active === key ? "border-[#a7c7ff] bg-[#eef5ff] text-[#1d4ed8]" : "border-transparent text-[#334762] hover:bg-[#f6faff]")}>
+            {label}
+            <span className="tabular-nums">{String(counts[key]) + unit}</span>
+          </button>
+        ))}
+      </div>
+      <p className="px-3 pb-0.5 pt-1.5 text-xs leading-5 text-[#52657a]">
+        {advice}
+        {counts.related > 0 ? String(counts.related) + " 条同文件的创建拦截可在「全部记录」查看。" : null}
+      </p>
+    </section>
+  );
+}
+
 function ProblemCenterLivePage({ layoutMode }: Props) {
   const viewport = useWindowLayoutMode();
   const mode = layoutMode || viewport.mode;
@@ -278,6 +315,9 @@ function ProblemCenterLivePage({ layoutMode }: Props) {
     [],
   );
   const [scope, setScope] = useState<StateScope>("unresolved");
+  const [storage, setStorage] = useState<StorageGroup>(
+    initialLink.problemId || initialLink.taskId || initialLink.category ? "all" : "other",
+  );
   const [category, setCategory] = useState(initialLink.category || "");
   const [taskId, setTaskId] = useState(initialLink.taskId || "");
   const [severity, setSeverity] = useState("");
@@ -299,6 +339,7 @@ function ProblemCenterLivePage({ layoutMode }: Props) {
   }, [timeRange]);
   const filters = useMemo(() => ({
     state: STATE_QUERY[scope],
+    storage: scope === "unresolved" ? storage : undefined,
     categories: category ? [category] : [],
     severities: severity ? [severity] : [],
     taskId,
@@ -306,10 +347,11 @@ function ProblemCenterLivePage({ layoutMode }: Props) {
     since: rangeSince,
     offset: (page - 1) * pageSize,
     limit: pageSize,
-  }), [scope, category, severity, taskId, search, rangeSince, page, pageSize]);
+  }), [scope, storage, category, severity, taskId, search, rangeSince, page, pageSize]);
   const {
     problems,
     total,
+    storageCounts,
     summary,
     detail,
     loading,
@@ -353,6 +395,12 @@ function ProblemCenterLivePage({ layoutMode }: Props) {
 
   const selected = detail?.problem ?? problems.find((item) => item.id === selectedId) ?? null;
   const maxPage = Math.max(1, Math.ceil(total / pageSize));
+  useEffect(() => {
+    if (!loading && !error && page > maxPage) setPage(maxPage);
+  }, [error, loading, maxPage, page]);
+  const queueEmpty = scope !== "unresolved" ? "当前范围没有问题记录。"
+    : storageCounts?.all ? "当前分组没有记录，请切换分组查看其他问题。"
+    : "当前没有待处理问题。";
   const occurrences = detail?.history.occurrences ?? [];
   const actions = detail?.history.actions ?? [];
   const handleAction = async (action: ProblemAvailableAction) => {
@@ -442,7 +490,7 @@ function ProblemCenterLivePage({ layoutMode }: Props) {
       {detailError && selectedId === initialLink.problemId ? <p className="mt-3 rounded-lg border border-[#fecdd3] bg-[#fff7f8] p-3 text-xs text-[#be123c]">无法定位指定问题：{detailError}</p> : null}
       <div className="mt-3 min-h-0 flex-1 space-y-2 overflow-y-auto">
         {loading && problems.length === 0 ? [1, 2, 3, 4, 5, 6].map((item) => <div key={item} className="h-[84px] animate-pulse rounded-lg bg-[#eef5ff]" />) : null}
-        {!loading && problems.length === 0 ? <div className="grid h-full min-h-56 place-items-center rounded-lg border border-dashed border-[#c9d8ec] px-5 text-center text-sm text-[#52657a]">{scope === "unresolved" ? "当前没有待处理问题。" : "当前范围没有问题记录。"}</div> : null}
+        {!loading && problems.length === 0 && !error ? <div className="grid h-full min-h-56 place-items-center rounded-lg border border-dashed border-[#c9d8ec] px-5 text-center text-sm text-[#52657a]">{queueEmpty}</div> : null}
         {problems.map((problem) => <ProblemQueueItem key={problem.id} problem={problem} selected={problem.id === selectedId} onSelect={() => { setSelectedId(problem.id); setTab("diagnosis"); if (compact) setCompactDetailOpen(true); }} />)}
       </div>
       <footer className="mt-3 flex items-center justify-between text-xs text-[#52657a]">
@@ -524,6 +572,15 @@ function ProblemCenterLivePage({ layoutMode }: Props) {
         {compact ? <button type="button" onClick={() => setFiltersOpen((value) => !value)} className="ml-auto h-9 rounded-lg border border-[#c9d8ec] bg-white px-4 text-xs font-semibold text-[#3370ff]">筛选{category || severity || taskId || timeRange !== "all" ? " · 已启用" : ""}</button> : <div className="ml-auto flex flex-wrap items-center justify-end gap-2">{advancedFilters}</div>}
       </div>
       {compact && filtersOpen ? <div className="grid grid-cols-2 gap-2 rounded-lg border border-[#d7e4f5] bg-[#fbfdff] p-3">{advancedFilters}</div> : null}
+      {scope === "unresolved" && storageCounts ? (
+        <StorageGroups counts={storageCounts} active={storage} onChange={(next) => {
+          setStorage(next);
+          setSelectedId(null);
+          setCompactDetailOpen(false);
+          setPage(1);
+          setTab("diagnosis");
+        }} />
+      ) : null}
       <div className={cn("grid min-h-0 flex-1 gap-4", compact ? "grid-cols-1" : wide ? "grid-cols-[304px_minmax(512px,1fr)_328px]" : "grid-cols-[304px_minmax(664px,1fr)]")}>
         {queue}
         {!compact ? workbench : null}

@@ -1,6 +1,6 @@
 # LarkSync 同步逻辑说明
 
-本文说明 v1.3.1 的同步行为、状态和主要调用。单设备连接飞书，按实际文件身份和已确认内容判断方向。用户操作见 [文件与版本](USAGE.md#文件与版本)。验证证据和已知限制见 [原生文件验证](design/native-file-verification.md)。
+本文说明 v1.3.2 的同步行为、状态和主要调用。单设备连接飞书，按实际文件身份和已确认内容判断方向。用户操作见 [文件与版本](USAGE.md#文件与版本)。验证证据和已知限制见 [原生文件验证](design/native-file-verification.md)。
 
 ## 文件身份与手动操作
 
@@ -110,7 +110,7 @@
 - `GET /open-apis/drive/v1/files`：每个文件夹分页 1 次（page_size=200）
 
 **Docx 下载**
-- `GET /open-apis/docx/v1/documents/{document_id}/blocks`：按 500 分页（= `ceil(blocks/500)`）
+- `GET /open-apis/docx/v1/documents/{document_id}/blocks`：按 200 分页（= `ceil(blocks/200)`）
 - 图片下载：
   - `GET /open-apis/drive/v1/medias/{file_token}/download`（优先）
   - 失败时回退 `GET /open-apis/drive/v1/files/{file_token}/download`
@@ -132,6 +132,8 @@
 - 修复：对于“原子保存”（临时文件 -> rename）的场景，去抖和忽略**以 dest_path 为准**，避免漏掉真实变更。
 - 监听器将需要核查的路径加入待上传队列。实际检查使用用户配置的全局上传周期。初扫保留已入队编辑的真实时间。
 
+- 含仅上传范围的定时增量任务，在没有待确认删除时只预查目标目录和各级父目录，仍读取相关目录的全部分页。全量、补齐或有待确认删除时使用完整范围。创建前独立复核父目录，拒绝有歧义的同名目录、快捷方式和不完整的分页。
+
 ### 4.2 Markdown 文件上传
 
 #### 4.2.1 原生文件
@@ -144,6 +146,15 @@
 #### 4.2.2 已绑定的飞书在线文档
 支持 `update_mode = auto / partial / full`。
 
+**文件引用**
+
+- 每批先处理普通文件，再处理 Markdown。相对路径按当前文档目录定位，不按文件名或全局相同摘要选择目标。普通 MD 间的链接不在本次替换范围内。
+- 将内联本地文件引用（含 PDF 的 `![文字](资料.pdf#page=3)`）转换为指向飞书普通文件的文本链接。真实图片仍采用图片块。图片标记指向非图片扩展名时停止转换。
+- 每个原件必须是当前账号、任务与允许上传范围内有直接映射的文件。核对名称、目录成员、身份和直达地址，再流式比对本地与云端内容。同一文档中多次引用同一路径，同一轮核验共用结果。提交前再次核验。
+- 保留各次引用的文字和正整数 `#page=N`。未知参数、缺少可用映射或内容不一致时停止，不退回逐条上传内嵌附件。只链接现有对象，不自动授予读者权限，不固定旧版字节。
+- 按块树顺序还原引用。写入新块后分页回读新增子树。比较链接位置、文字、完整地址、顺序及数量，复核原件和文档修订后才能删除对应旧块。写入后核对失败可能留下新旧并存的内容，不确认同步，也不盲删。
+- 增强模式按原路径逐层核对镜像目录。内容相同则跳过写入。没有回执的同名镜像只能在单一直接成员和字节一致时免写，不据此取得覆盖权。存在未确认的镜像创建或不同内容时保留待核对。
+
 **partial / auto（块级更新）**
 - 按 Markdown block 计算 diff，仅更新变化块。
 - 若块级映射不一致，自动 bootstrap 重建基线后再尝试。
@@ -153,26 +164,35 @@
   - `POST /open-apis/docx/v1/documents/blocks/convert`：1 次（把 Markdown block 转为 blocks）
   - `POST /open-apis/docx/v1/documents/{document_id}/blocks/{root_block_id}/children`：1 次（创建新块，可能分 chunk）
   - 删除旧块：`DELETE /open-apis/docx/v1/documents/{document_id}/blocks/{root_block_id}/children/batch_delete`（按 50 一批）
-- 图片/附件：
+- 图片与文件链接
   - 图片：`POST /open-apis/drive/v1/medias/upload_all` + `PATCH /open-apis/docx/v1/documents/{document_id}/blocks/{block_id}`
-  - 内嵌附件受父类型和大小限制。超出支持范围、上传失败或挂接失败时整篇不能确认为已同步。普通文件分片能力不能用于推断内嵌附件可上传。
+  - 文件链接使用文本块内的链接样式。原件保留在普通文件位置。
 
 **full（全量覆盖）**
 1. 读取当前文档 blocks。
-2. 全量 convert -> create 新块。
-3. 删除旧块。
+2. 整篇转换并创建新块。
+3. 有文件引用时先核对新增子树，核验通过后删除旧块。
 
 **接口调用**
-- `GET /open-apis/docx/v1/documents/{document_id}/blocks`：按 500 分页
+- `GET /open-apis/docx/v1/documents/{document_id}/blocks`：按 200 分页
 - `POST /open-apis/docx/v1/documents/blocks/convert`：1 次（整篇）
 - `POST /open-apis/docx/v1/documents/{document_id}/blocks/{root_block_id}/children`：按块 chunk 数量
 - `DELETE /open-apis/docx/v1/documents/{document_id}/blocks/{root_block_id}/children/batch_delete`：按 50 一批
-- 图片/附件上传与 patch 同上
+- 图片和文件链接的处理同上
 
 ### 4.3 普通文件上传
 
 - 不超过 20 MiB 走 `upload_all`，大文件依次执行 `upload_prepare`、`upload_part` 和 `upload_finish`。已绑定对象使用原文件身份。
 - 覆盖前核对远端内容与基线，完成后回读验证。第一次创建未获得可靠结果时停止自动重放。
+- 已有文件核验远端字节等于本次内容时复用文件，常规重试不新增版本。冲突处理中显式采用本地的操作保留原有语义。
+
+#### 4.3.1 明确拒绝和结果不明
+
+- 新建请求使用持久化的独立意图记录。仅在 `upload_all`、`upload_prepare` 或 `upload_part` 返回 HTTP 400 且完整响应明确给出整数错误码 `1061101` 或 `1061043` 时解除本次创建保护。不接受成功数据、重复字段和截断响应。超时、网关错误或最终提交结果不明时保留保护。
+- 旧版普通文件创建记录须为未改变的 64 字符摘要标记。匹配标记写入时刻起 30 秒内唯一的同账号、同任务、同路径事件，检查对应定时上传运行的起止、失败终态与旧版明确拒绝消息。后续只有确定未发出写入的防重复拦截可以排除，其他事件继续保护。新格式标记不能使用这条历史规则。
+- 重试前重新确认没有文件绑定、云目录完整且没有同名对象。原子替换旧标记后才上传最新快照。不会批量删除历史记录。
+- `1061101` 使本批剩余文件和后续删除暂缓。启用任务保留普通待传队列和新编辑的静默期，冲突强制操作不自动重放。定时上行按账号退避 5、10、20、30 分钟，之后维持 30 分钟，上传成功后重置。退避状态仅在内存中。重启会重新扫描。
+- `1061043` 只影响单个文件。问题中心按筛选范围汇总受影响文件，同文件随后出现的防重复创建提示仍在全部记录中。显示分组不参与重试授权或结案判断。
 
 ## 5. 同步判定
 
@@ -186,7 +206,7 @@
 - Watcher ignore（静默期）：5 秒
 - 启动保护阈值：48 小时；触发后先执行无删除补齐，再进入常规同步。
 - 主动导入按任务回执轮询，默认最多 60 次，间隔 2 秒。存在截断或资源警告时不确认转换。
-- Docx list_blocks page_size：500
+- Docx 分页读取每页 200 块
 - 默认调度：
   - 上传：`upload_interval_value=2`, `upload_interval_unit=seconds`
   - 下载：`download_interval_value=1`, `download_interval_unit=days`, `download_daily_time=01:00`

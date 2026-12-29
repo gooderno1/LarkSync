@@ -31,6 +31,7 @@ const problem: ProblemItem = {
   ],
 };
 let mockProblem: ProblemItem = problem;
+let storageCounts: Record<string, number> | undefined;
 
 vi.mock("../hooks/useTasks", () => ({
   useTasks: () => ({ tasks: [{ id: "task-1", name: "项目文档同步" }] }),
@@ -39,6 +40,7 @@ vi.mock("../hooks/useTasks", () => ({
 vi.mock("../hooks/useProblems", () => ({
   useProblems: () => ({
     problems: [mockProblem],
+    storageCounts,
     total: 1,
     summary: { unresolved: 1, by_state: { open: 1 }, by_category: { upload: 1 }, by_severity: { high: 1 } },
     detail: {
@@ -71,6 +73,19 @@ vi.mock("../components/ui/toast", () => ({
 describe("ConflictResolutionPage smoke", () => {
   beforeEach(() => {
     mockProblem = problem;
+    storageCounts = undefined;
+  });
+
+  it("shows account-wide limits separately without losing the underlying history", () => {
+    storageCounts = { all: 120, quota: 57, size: 3, related: 52, other: 8 };
+    const html = renderToStaticMarkup(<ConflictResolutionPage layoutMode="standard" />);
+    expect(html).toContain("空间不足");
+    expect(html).toContain("57 个文件");
+    expect(html).toContain("单文件过大");
+    expect(html).toContain("3 个文件");
+    expect(html).toContain("其他问题");
+    expect(html).toContain("全部记录");
+    expect(html).toContain("52 条");
   });
 
   it("renders the standard two-column problem center with backend actions", () => {

@@ -42,6 +42,7 @@ class SyncTaskStatus:
 
     review_files: int = 0
     protected_files: int = 0
+    quota_deferred: bool = False
 
     def outcome(self) -> SyncState:
         if self.failed_files or self.delete_failed_files:

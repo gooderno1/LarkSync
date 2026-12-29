@@ -13,7 +13,6 @@ from src.services.transcoder import BLOCK_TYPE_FILE, BLOCK_TYPE_TABLE
 RequestJsonFn = Callable[..., Awaitable[dict[str, Any]]]
 SanitizeBlockFn = Callable[[dict[str, Any]], dict[str, Any]]
 ReplaceImageBlockFn = Callable[..., Awaitable[None]]
-ReplaceFileBlockFn = Callable[..., Awaitable[None]]
 PopulateTableCellsFn = Callable[..., Awaitable[None]]
 FallbackTableBlockFn = Callable[..., Awaitable[bool]]
 SummarizeBlockTypesFn = Callable[[Iterable[dict[str, Any]]], dict[int | None, int]]
@@ -54,18 +53,6 @@ def build_create_chunks(
     return chunks
 
 
-def extract_file_block_id(created_block: dict[str, Any]) -> str | None:
-    block_id = created_block.get("block_id")
-    if created_block.get("block_type") == BLOCK_TYPE_FILE and isinstance(block_id, str):
-        return block_id
-    children = created_block.get("children") or []
-    if children and isinstance(children[0], str):
-        return children[0]
-    if isinstance(block_id, str):
-        return block_id
-    return None
-
-
 class DocxBlockCreateService:
     def __init__(
         self,
@@ -73,31 +60,25 @@ class DocxBlockCreateService:
         request_json: RequestJsonFn,
         sanitize_block: SanitizeBlockFn,
         replace_image_block: ReplaceImageBlockFn,
-        replace_file_block: ReplaceFileBlockFn,
         populate_table_cells: PopulateTableCellsFn,
         fallback_table_block_without_code: FallbackTableBlockFn,
         summarize_block_types: SummarizeBlockTypesFn,
         truncate_payload: TruncatePayloadFn,
         media_uploader: Any,
-        file_uploader: Any,
         base_url: str,
         image_parent_type: str,
-        file_parent_type: str,
         service_error_cls: type[Exception],
     ) -> None:
         self._request_json = request_json
         self._sanitize_block = sanitize_block
         self._replace_image_block = replace_image_block
-        self._replace_file_block = replace_file_block
         self._populate_table_cells = populate_table_cells
         self._fallback_table_block_without_code = fallback_table_block_without_code
         self._summarize_block_types = summarize_block_types
         self._truncate_payload = truncate_payload
         self._media_uploader = media_uploader
-        self._file_uploader = file_uploader
         self._base_url = base_url.rstrip("/")
         self._image_parent_type = image_parent_type
-        self._file_parent_type = file_parent_type
         self._service_error_cls = service_error_cls
 
     async def create_children_recursive(
@@ -114,6 +95,8 @@ class DocxBlockCreateService:
         file_paths: dict[str, Path] | None = None,
         error_flag: dict[str, bool] | None = None,
     ) -> None:
+        if file_paths or any(block_map[key].get("block_type") == BLOCK_TYPE_FILE for key in child_ids):
+            raise self._service_error_cls("不能按块上传本地附件，请先核对云端原件")
         next_index = insert_index
         create_chunks = build_create_chunks(
             child_ids=child_ids,
@@ -135,17 +118,12 @@ class DocxBlockCreateService:
             if next_index >= 0:
                 payload["index"] = next_index
             image_uploads: list[tuple[int, Path]] = []
-            file_uploads: list[tuple[int, Path]] = []
             if image_paths:
                 for idx, child_id in enumerate(chunk):
                     image_path = image_paths.get(child_id)
                     if image_path:
                         image_uploads.append((idx, image_path))
-            if file_paths:
-                for idx, child_id in enumerate(chunk):
-                    file_path = file_paths.get(child_id)
-                    if file_path:
-                        file_uploads.append((idx, file_path))
+
             if next_index >= 0:
                 next_index += len(chunk)
             try:
@@ -187,14 +165,6 @@ class DocxBlockCreateService:
                 await self._upload_created_images(
                     created=created,
                     image_uploads=image_uploads,
-                    document_id=document_id,
-                    user_id_type=user_id_type,
-                )
-
-            if file_uploads:
-                await self._upload_created_files(
-                    created=created,
-                    file_uploads=file_uploads,
                     document_id=document_id,
                     user_id_type=user_id_type,
                 )
@@ -385,46 +355,8 @@ class DocxBlockCreateService:
             except Exception as exc:
                 raise self._service_error_cls(f"图片上传或回填失败: {image_path.name} ({exc})") from exc
 
-    async def _upload_created_files(
-        self,
-        *,
-        created: list[dict[str, Any]],
-        file_uploads: list[tuple[int, Path]],
-        document_id: str,
-        user_id_type: str,
-    ) -> None:
-        for idx, file_path in file_uploads:
-            if idx >= len(created):
-                raise self._service_error_cls("附件块创建缺少回执")
-            new_block = created[idx]
-            target_file_block_id = extract_file_block_id(new_block)
-            if not target_file_block_id:
-                logger.error(
-                    "附件块回填失败: document_id={} reason=missing_file_block path={} block={}",
-                    document_id,
-                    file_path,
-                    self._truncate_payload(new_block),
-                )
-                raise self._service_error_cls("附件块没有可回填的目标")
-            try:
-                upload = await self._file_uploader.upload_file(
-                    file_path=file_path,
-                    parent_node=target_file_block_id,
-                    parent_type=self._file_parent_type,
-                    record_db=False,
-                )
-                await self._replace_file_block(
-                    document_id=document_id,
-                    block_id=target_file_block_id,
-                    token=upload.file_token,
-                    user_id_type=user_id_type,
-                )
-            except Exception as exc:
-                raise self._service_error_cls(f"附件上传或回填失败: {file_path.name} ({exc})") from exc
-
 
 __all__ = [
     "DocxBlockCreateService",
     "build_create_chunks",
-    "extract_file_block_id",
 ]

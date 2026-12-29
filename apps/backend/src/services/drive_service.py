@@ -145,6 +145,14 @@ class DriveService:
                 results[item.doc_token] = item
         return results
 
+    async def matches_file(self, token: str, *, expected_hash: str, expected_size: int) -> bool:
+        """Use this account's streaming reader without materializing a second copy."""
+        from src.services.file_downloader import FileDownloader
+
+        return await FileDownloader(client=self._client, base_url=self._base_url).matches_file(
+            token, expected_hash=expected_hash, expected_size=expected_size,
+        )
+
     async def create_folder(self, parent_token: str, name: str) -> str:
         """在指定父文件夹中创建子文件夹，返回新文件夹的 token。"""
         url = f"{self._base_url}/open-apis/drive/v1/files/create_folder"

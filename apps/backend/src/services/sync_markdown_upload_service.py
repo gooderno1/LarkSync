@@ -13,6 +13,7 @@ from src.services.docx_service import (
 )
 from src.services.drive_service import DriveService
 from src.services.docx_revision import parse_revision, write_session, stamp_revision
+from src.services.docx_references import ReferencePlan
 from src.services.transfer_guard import CreationGuard, keep_version, source_for, signature
 from src.services.file_uploader import FileUploader
 from src.services.import_task_service import ImportTaskService
@@ -153,11 +154,15 @@ class SyncMarkdownUploadService:
             return
 
         imported_doc = False
+        references = None
         guard = CreationGuard(task.id, path, "docx")
         if not link:
             digest, size, _ = signature(source_for(path))
             if not size:
                 raise RuntimeError("不能将空白原件转换为云文档")
+            references = await ReferencePlan.prepare(
+                source_for(path).read_text(encoding="utf-8"), path.parent, task, self._link_service, drive_service,
+            )
             await asyncio.to_thread(keep_version, task.id, path, source_for(path), digest)
             link, imported_doc = await self._create_cloud_doc_for_markdown(
                 task=task,
@@ -284,6 +289,8 @@ class SyncMarkdownUploadService:
             )
             return
 
+        if references is None:
+            references = await ReferencePlan.prepare(markdown, path.parent, task, self._link_service, drive_service)
         # Preserve the exact source before any lossy conversion or destructive mutation.
         await asyncio.to_thread(keep_version, task.id, path, source, file_hash)
         if not link.pair_role and self._should_sync_md_cloud_mirror(task):
@@ -306,7 +313,9 @@ class SyncMarkdownUploadService:
         lock = self._doc_locks.setdefault(link.cloud_token, asyncio.Lock())
         markdown_tables_rendered = False
         baseline = None if force and status.trigger_source == "conflict_resolution" else link.cloud_revision
-        async with lock, write_session(docx_service, link.cloud_token, baseline, task=task) as document:
+        async with lock, write_session(
+            docx_service, link.cloud_token, baseline, task=task, references=references,
+        ) as document:
             initial_revision=document.revision
             logger.info(
                 "上传文档: task_id={} path={} token={}",
@@ -315,7 +324,7 @@ class SyncMarkdownUploadService:
                 link.cloud_token,
             )
             if imported_doc:
-                if resource_signature or has_uploadable_images or table_render_repair_required:
+                if references.originals or resource_signature or has_uploadable_images or table_render_repair_required:
                     logger.info(
                         "导入创建后检测到需转换器修复的 Markdown 内容，改用块级覆盖: task_id={} path={} token={} has_images={} large_table={}",
                         task.id,
@@ -381,7 +390,9 @@ class SyncMarkdownUploadService:
             raise RuntimeError("上传期间引用资源发生变化，未确认同步")
         if not imported_doc and initial_revision and document.revision==initial_revision:
             raise RuntimeError("在线文档未取得新修订回执，保留待上传状态")
-        original_import = imported_doc and not (resource_signature or has_uploadable_images or table_render_repair_required)
+        original_import = imported_doc and not (
+            references.originals or resource_signature or has_uploadable_images or table_render_repair_required
+        )
         synced_at = link.updated_at if original_import else time.time()
         cloud_revision = self._build_cloud_revision(
             link.cloud_token,
@@ -407,7 +418,8 @@ class SyncMarkdownUploadService:
             local_resource_signature=resource_signature,
             resource_sync_revision=cloud_revision,
         )
-        guard.finish()
+        if imported_doc:
+            guard.finish()
         status.completed_files += 1
         self._record_event(status, SyncFileEvent(path=str(path), status="uploaded"), task)
         logger.info("上传完成: task_id={} path={}", task.id, path)

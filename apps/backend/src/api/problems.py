@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator
 
 from src.core.file_manager import open_directory_in_file_manager
+from src.services.storage_problems import StorageView
 from src.services.conflict_resolution_service import ConflictResolutionService
 from src.services.problem_service import (
     AvailableProblemAction,
@@ -118,6 +119,7 @@ class ProblemActionResponse(BaseModel):
 class ProblemListResponse(BaseModel):
     total: int
     items: list[ProblemResponse]
+    storage: dict[str, int] | None = None
 
 
 class ProblemSummaryResponse(BaseModel):
@@ -187,12 +189,15 @@ async def list_problems(
     until: float | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    storage: Literal["all", "quota", "size", "other"] | None = Query(default=None),
     refresh: bool = Query(default=False),
 ) -> ProblemListResponse:
     problem_service = _service(request)
     if refresh:
         await problem_service.refresh_sources()
+    view = StorageView(storage) if storage else None
     total, items = await problem_service.list_problems(
+        storage=view,
         state=state,
         categories=categories,
         severities=severities,
@@ -206,6 +211,7 @@ async def list_problems(
     return ProblemListResponse(
         total=total,
         items=[ProblemResponse.from_item(item) for item in items],
+        storage=view.counts if view else None,
     )
 
 

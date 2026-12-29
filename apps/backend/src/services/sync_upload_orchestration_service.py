@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
@@ -10,7 +11,8 @@ from loguru import logger
 from src.core.error_text import describe_exception
 from src.services.docx_service import DocxService
 from src.services.drive_service import DriveService
-from src.services.file_uploader import FileUploader
+from src.services.file_uploader import FileUploader, UploadRejected
+from src.services.upload_limits import QUOTA, QuotaDelay
 from src.services.file_workspace import IdentityChanged
 from src.services.review_flow import already_reviewed
 from src.services.import_task_service import ImportTaskService
@@ -18,7 +20,7 @@ from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_runtime import begin_phase, observe_item, advance_item, discover_items
 from src.services.sync_task_service import SyncTaskItem
 
-PrefillLinksFn = Callable[[SyncTaskItem, DriveService], Awaitable[None]]
+PrefillLinksFn = Callable[..., Awaitable[None]]
 EnqueueMissingLocalDeletesFn = Callable[..., Awaitable[None]]
 IterLocalFilesFn = Callable[[SyncTaskItem], Iterable[Path]]
 UploadPathFn = Callable[..., Awaitable[None]]
@@ -45,6 +47,7 @@ class SyncUploadOrchestrationService:
         upload_path: UploadPathFn,
         process_pending_deletes: ProcessPendingDeletesFn,
         record_event: RecordEventFn,
+        requeue: Callable[[str, Path], None] | None = None,
     ) -> None:
         self._prefill_links_from_cloud = prefill_links_from_cloud
         self._enqueue_missing_local_deletes = enqueue_missing_local_deletes
@@ -52,6 +55,25 @@ class SyncUploadOrchestrationService:
         self._upload_path = upload_path
         self._process_pending_deletes = process_pending_deletes
         self._record_event = record_event
+        self._requeue = requeue
+        self._quota: dict[str, QuotaDelay] = {}
+
+    def quota_blocked(self, account: str) -> bool:
+        delay = self._quota.get(account)
+        return delay is not None and time.monotonic() < delay.until
+
+    def _defer(self, task: SyncTaskItem, status: SyncTaskStatus, paths: list[Path]) -> None:
+        status.quota_deferred = True
+        # An override is a one-shot decision. Never queue it as an automatic override.
+        if task.enabled and status.trigger_source != "conflict_resolution" and self._requeue:
+            for path in paths:
+                self._requeue(task.id, path)
+        remaining = len(paths) - 1
+        if remaining:
+            self._record_event(status, SyncFileEvent(
+                path=task.local_path, status="quota_deferred",
+                message=f"飞书空间不足，本批另有 {remaining} 项未尝试，稍后再检查",
+            ), task)
 
     async def run_upload(
         self,
@@ -78,12 +100,14 @@ class SyncUploadOrchestrationService:
                 return files
 
             files = await asyncio.to_thread(collect_files)
+            # Never create an attachment implicitly. Let scheduled originals finish first.
+            files.sort(key=lambda p: p.suffix.lower() == ".md")
             logger.info("上传阶段: task_id={} files={}", task.id, len(files))
             status.total_files += len(files)
             begin_phase("uploading", direction="upload", total=len(files))
-            for path in files:
+            for index, path in enumerate(files):
                 observe_item(str(path))
-                await self._upload_with_guard(
+                quota_hit = await self._upload_with_guard(
                     task=task,
                     status=status,
                     path=path,
@@ -91,6 +115,9 @@ class SyncUploadOrchestrationService:
                     force=False,
                 )
                 advance_item()
+                if quota_hit:
+                    self._defer(task, status, files[index:])
+                    return
             if allow_deletes:
                 begin_phase("deleting", direction="upload")
                 await self._process_pending_deletes(
@@ -114,20 +141,25 @@ class SyncUploadOrchestrationService:
     ) -> None:
         try:
             begin_phase("scanning_cloud", direction="upload")
+            candidates = list(paths)
             if task.sync_mode == "upload_only" or any(rule.sync_mode == "upload_only" for rule in task.path_sync_rules):
-                await self._prefill_links_from_cloud(task, runtime.drive_service)
+                if claim is not None and candidates and status.trigger_source == "scheduled_upload":
+                    await self._prefill_links_from_cloud(task, runtime.drive_service, targets=candidates)
+                else:
+                    await self._prefill_links_from_cloud(task, runtime.drive_service)
             if allow_deletes:
                 await self._enqueue_missing_local_deletes(task=task, status=status)
-            path_list = [path for path in paths if not already_reviewed(path)]
+            path_list = [path for path in candidates if not already_reviewed(path)]
+            path_list.sort(key=lambda p: p.suffix.lower() == ".md")
             status.total_files += len(path_list)
             begin_phase("uploading", direction="upload", total=len(path_list))
-            for path in path_list:
+            for index, path in enumerate(path_list):
                 if claim is not None and not claim(path):
                     status.total_files -= 1
                     advance_item()
                     continue
                 observe_item(str(path))
-                await self._upload_with_guard(
+                quota_hit = await self._upload_with_guard(
                     task=task,
                     status=status,
                     path=path,
@@ -135,6 +167,9 @@ class SyncUploadOrchestrationService:
                     force=bool(force_paths and str(path) in force_paths),
                 )
                 advance_item()
+                if quota_hit:
+                    self._defer(task, status, path_list[index:])
+                    return
             if allow_deletes:
                 begin_phase("deleting", direction="upload")
                 await self._process_pending_deletes(
@@ -153,7 +188,9 @@ class SyncUploadOrchestrationService:
         path: Path,
         runtime: UploadRuntimeServices,
         force: bool,
-    ) -> None:
+    ) -> bool:
+        """Return true only on an explicit account-wide storage refusal."""
+        before = status.completed_files
         try:
             await self._upload_path(
                 task,
@@ -165,6 +202,8 @@ class SyncUploadOrchestrationService:
                 runtime.import_task_service,
                 force=force,
             )
+            if status.completed_files > before:
+                self._quota.pop(task.account_id, None)
         except IdentityChanged as exc:
             self._record_event(
                 status, SyncFileEvent(path=str(path), status="identity_review", message=str(exc)), task,
@@ -206,6 +245,10 @@ class SyncUploadOrchestrationService:
                 path,
                 error_message,
             )
+            if isinstance(exc, UploadRejected) and exc.code == QUOTA:
+                self._quota.setdefault(task.account_id, QuotaDelay()).reject(time.monotonic())
+                return True
+        return False
 
     @staticmethod
     async def _close_owned_services(runtime: UploadRuntimeServices) -> None:

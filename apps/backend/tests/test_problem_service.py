@@ -1182,6 +1182,12 @@ async def test_reconcile_task_download_failure_uses_later_directional_no_change_
                 updated_at=1.0,
             )
         )
+        # Supply the actual direction, independent of the pytest temporary folder name.
+        session.add(SyncRun(
+            run_id="run-download-failed", task_id="task-check-recovery",
+            state="failed", trigger_source="scheduled_download",
+            started_at=9.0, finished_at=10.0, created_at=9.0, updated_at=10.0,
+        ))
         session.add(
             SyncTaskCheckState(
                 task_id="task-check-recovery",

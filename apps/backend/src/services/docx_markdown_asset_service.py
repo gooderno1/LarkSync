@@ -30,6 +30,11 @@ StripPlaceholdersFromBlock = Callable[[dict[str, Any], re.Pattern[str]], bool]
 SetBlockPlainText = Callable[[dict[str, Any], str], None]
 HasTextElements = Callable[[dict[str, Any]], bool]
 
+IMAGE_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".jfif", ".gif", ".bmp", ".webp", ".svg", ".tif", ".tiff",
+    ".avif", ".heic", ".heif", ".ico",
+})
+
 _HTML_IMAGE_PATTERN = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
 _HTML_IMAGE_SRC_PATTERN = re.compile(
     r"""\bsrc\s*=\s*(?P<quote>["'])(?P<src>.*?)(?P=quote)""",
@@ -41,6 +46,8 @@ _HTML_IMAGE_SRC_PATTERN = re.compile(
 class MarkdownInlineResource:
     raw: str
     ref: str
+    start: int
+    label: str
 
 
 class DocxMarkdownAssetService:
@@ -119,32 +126,6 @@ class DocxMarkdownAssetService:
             image_paths[placeholder] = image_path
             processed = processed.replace(raw, placeholder, 1)
         return processed, placeholders, image_paths
-
-    def build_file_placeholders(
-        self,
-        markdown: str,
-        base_path: str | Path | None,
-    ) -> tuple[str, dict[str, str], dict[str, Path]]:
-        processed = markdown
-        placeholders: dict[str, str] = {}
-        file_paths: dict[str, Path] = {}
-        for item in _iter_markdown_inline_resources(markdown, image=False):
-            raw = item.raw
-            ref = self._normalize_image_ref(item.ref)
-            if self._is_remote_link(ref):
-                continue
-            file_path = self.resolve_image_path(ref, base_path)
-            if (
-                not file_path.exists()
-                or not file_path.is_file()
-                or file_path.suffix.lower() == ".md"
-            ):
-                continue
-            placeholder = f"[[LARKSYNC_FILE:{self._hash_text(str(file_path))}]]"
-            placeholders[placeholder] = ref
-            file_paths[placeholder] = file_path
-            processed = processed.replace(raw, placeholder, 1)
-        return processed, placeholders, file_paths
 
     def resolve_html_image_path(
         self,
@@ -432,6 +413,8 @@ def _iter_markdown_inline_resources(
         yield MarkdownInlineResource(
             raw=markdown[start : close_paren + 1],
             ref=markdown[open_paren + 1 : close_paren],
+            start=start,
+            label=markdown[label_open + 1 : label_close],
         )
         cursor = close_paren + 1
 
@@ -458,6 +441,23 @@ def _collect_fenced_code_ranges(markdown: str) -> list[tuple[int, int]]:
         offset += len(line)
     if fence_marker is not None:
         ranges.append((fence_start, len(markdown)))
+    # Inline examples are literal text as well. Match equal-length delimiter runs.
+    ticks = list(re.finditer(r"`+", markdown))
+    starts: dict[int, int] = {}
+    ends: dict[int, int] = {}
+    for tick in reversed(ticks):
+        if _range_end_containing(tick.start(), ranges) is not None:
+            starts.clear()
+            continue
+        size = len(tick[0])
+        if size in starts and not _is_escaped(markdown, tick.start()):
+            ends[tick.start()] = starts[size]
+        starts[size] = tick.end()
+    cursor = 0
+    for start, end in reversed(list(ends.items())):
+        if start >= cursor and "\n\n" not in markdown[start:end]:
+            ranges.append((start, end))
+            cursor = end
     return ranges
 
 

@@ -11,6 +11,7 @@ from src.services.drive_service import DriveService
 from src.services.file_uploader import FileUploader
 from src.services.transfer_guard import CreationGuard, source_for
 from src.services.import_task_service import ImportTaskService
+from src.services.path_sanitizer import sanitize_filename, sanitize_path_segment
 from src.services.sync_link_service import SyncLinkService
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.review_flow import already_reviewed
@@ -227,17 +228,29 @@ class SyncPathUploadService:
         logger.info("上传文件: task_id={} path={} parent={}", task.id, path, parent_token)
         guard = CreationGuard(task.id, path, "file")
         if not link:
+            legacy = guard.legacy()
+            refusal = None
+            if legacy and drive_service and hasattr(self._link_service, "historical_upload_refusal"):
+                refusal = await self._link_service.historical_upload_refusal(
+                    account=task.account_id, task_id=task.id, path=str(path), started=legacy[1] / 1e9,
+                )
             if drive_service and any(
-                obj.name == path.name for obj in await self._list_files_all(drive_service, parent_token)
+                path.name.casefold() in {
+                    obj.name.casefold(), sanitize_filename(obj.name).casefold(), sanitize_path_segment(obj.name).casefold(),
+                }
+                for obj in await self._list_files_all(drive_service, parent_token)
             ):
                 raise RuntimeError("云端存在未确认的同名文件，请先核对同步关系")
-            guard.begin(file_hash)
-        result = await file_uploader.publish_snapshot(
-            source_for(path), parent_token, existing_token=link.cloud_token if link else None,
-            expected_hash=link.local_hash if link else None, expected_size=link.local_size if link else None,
-            use_local=force and status.trigger_source == "conflict_resolution",
-            **({"remote_name":member.name,"before_commit":recheck} if link else {}),
-        )
+            if await self._link_service.get_by_local_path(str(path)) is not None:
+                raise RuntimeError("创建前已建立映射，已阻止重复创建")
+            guard.begin(file_hash, rejected=legacy if refusal else None)
+        with guard.request():
+            result = await file_uploader.publish_snapshot(
+                source_for(path), parent_token, existing_token=link.cloud_token if link else None,
+                expected_hash=link.local_hash if link else None, expected_size=link.local_size if link else None,
+                use_local=force and status.trigger_source == "conflict_resolution",
+                **({"remote_name":member.name,"before_commit":recheck} if link else {}),
+            )
         from src.services.file_downloader import PUBLISHED_FILE
 
         if result.file_hash != file_hash or not result.file_token:
@@ -257,7 +270,8 @@ class SyncPathUploadService:
             cloud_name=member.name if link else path.name,
             cloud_mtime=0.0,  # Local completion time is not a server watermark.
         )
-        guard.finish()
+        if not link:
+            guard.finish()
         status.completed_files += 1
         self._record_event(status, SyncFileEvent(path=str(path), status="uploaded"), None)
 

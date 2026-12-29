@@ -5,11 +5,11 @@ from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
 
 from loguru import logger
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.db.models import SyncLink, SyncBlockState, SyncRunEvent
+from src.db.models import SyncLink, SyncBlockState, SyncRun, SyncRunEvent
 from src.services.sync_event_store import SyncEventRecord
 from src.services.sync_run_event_service import SyncRunEventService
 from src.db.session import get_session_maker
@@ -284,6 +284,44 @@ class SyncLinkService:
         except SQLAlchemyError:
             logger.exception("同步映射读取失败，阻止重新创建: {}", local_path)
             raise
+
+    async def historical_upload_refusal(
+        self, *, account: str, task_id: str, path: str, started: float,
+    ) -> int | None:
+        """Match one legacy create intent with one terminal event in its own upload run."""
+        from src.services.upload_limits import PENDING_CREATE, legacy_refusal
+
+        if account != self._account_id():
+            return None
+        maker = self._session_maker or get_session_maker()
+        async with maker() as session:
+            if await session.get(SyncLink, (account, path)) is not None:
+                return None
+            events = (await session.execute(
+                select(SyncRunEvent, SyncRun).outerjoin(SyncRun, SyncRunEvent.run_id == SyncRun.run_id).where(
+                    SyncRunEvent.account_id == account, SyncRunEvent.task_id == task_id, SyncRunEvent.path == path,
+                    SyncRunEvent.timestamp >= started,
+                    # Only the exact later protection notice represents no remote write.
+                    or_(
+                        SyncRunEvent.timestamp <= started + 30,
+                        SyncRunEvent.status != "failed",
+                        SyncRunEvent.message.is_(None),
+                        SyncRunEvent.message != PENDING_CREATE,
+                    ),
+                ).limit(2)
+            )).all()
+        if len(events) != 1:
+            return None
+        event, run = events[0]
+        if (
+            not run or run.account_id != account or run.task_id != task_id
+            or run.trigger_source != "scheduled_upload" or run.state != "failed" or not run.finished_at
+            or not run.started_at <= started <= event.timestamp <= run.finished_at
+            or event.timestamp > started + 30
+            or event.status != "failed"
+        ):
+            return None
+        return legacy_refusal(event.message or "")
 
     async def object_bindings(self, task_id: str, token: str) -> list[SyncLinkItem]:
         """All historical paths for this object, within one account and task."""

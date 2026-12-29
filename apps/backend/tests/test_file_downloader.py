@@ -95,11 +95,15 @@ async def test_matches_file_stops_reading_oversized_remote_content():
         def __init__(self):
             self.chunks_read = 0
             self.closed = False
+            self.iterator_closed = False
 
         async def __aiter__(self):
-            for _ in range(100):
-                self.chunks_read += 1
-                yield b"x" * (64 * 1024)
+            try:
+                for _ in range(100):
+                    self.chunks_read += 1
+                    yield b"x" * (64 * 1024)
+            finally:
+                self.iterator_closed = True
 
         async def aclose(self):
             self.closed = True
@@ -111,6 +115,31 @@ async def test_matches_file_stops_reading_oversized_remote_content():
     assert not await downloader.matches_file("token", expected_hash="hash", expected_size=18_770)
     assert stream.chunks_read == 1
     assert stream.closed
+    assert stream.iterator_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", [None, "gzip"])
+async def test_stream_verification_uses_file_bytes_not_encoded_response(encoding):
+    import gzip
+
+    original = b"content" * 20000
+    wire = gzip.compress(original) if encoding else original
+
+    class Bytes(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield wire[:5]
+            yield wire[5:]
+
+    client = StreamingClient(b"")
+    headers = {"content-length": str(len(wire))}
+    if encoding:
+        headers["content-encoding"] = encoding
+    client.response = httpx.Response(200, headers=headers, stream=Bytes())
+    assert await FileDownloader(client=client).matches_file(
+        "file", expected_hash=hashlib.sha256(original).hexdigest(), expected_size=len(original),
+    )
+    assert client.closed
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("versions","expected"),[(["3","3"],True),(["4"],False),(["3","4"],False),([None],False)])

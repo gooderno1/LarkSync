@@ -13,8 +13,10 @@ describe("problem query", () => {
       since: null,
       offset: 0,
       limit: 50,
+      storage: "quota",
     });
 
     expect(path).toContain("refresh=false");
+    expect(path).toContain("storage=quota");
   });
 });
