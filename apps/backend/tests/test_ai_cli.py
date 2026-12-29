@@ -92,6 +92,39 @@ def test_plan_returns_missing_inputs(capsys):
     assert not output["result"]["ready"]
 
 
+def test_scope_update_preview_is_offline_and_does_not_enable_task(tmp_path, monkeypatch, capsys):
+    spec = tmp_path / "scope.json"
+    payload = {"sync_scope": {
+        "mode": "selected", "root": "专项",
+        "included": [{"path": "专项/交付件", "kind": "folder"}],
+        "max_upload_mib": None,
+        "size_exempt": [{"path": "专项/交付件/手册.pdf", "kind": "file"}],
+    }}
+    spec.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(cli.request, "urlopen", lambda *a, **k: pytest.fail("preview network"))
+    code, output = invoke(capsys, "task-update", "--task-id", "t1", "--spec-file", str(spec), "--dry-run")
+    assert code == 0
+    assert output["result"]["payload"] == payload
+    assert cli.normalize_task_spec({"sync_scope": {}}, update=True) == {"sync_scope": {}}
+
+
+@pytest.mark.parametrize("scope", [
+    {"root": "project"},
+    {"mode": "all", "included": [{"kind": "folder", "path": "project"}]},
+    None, {"mode": "missing"}, {"typo": True}, {"max_upload_mib": True},
+    {"max_upload_mib": 0}, {"max_upload_mib": 1048577}, {"root": "../drafts"},
+    {"included": [{"kind": "folder", "path": "root//keep"}]},
+    {"included": [{"kind": "folder", "path": "root/ keep"}]},
+    {"included": [{"kind": "folder", "path": "root/keep."}]},
+    {"root": "root", "included": [{"kind": "folder", "path": "root2/keep"}]},
+    {"size_exempt": [{"kind": "folder", "path": "../escape"}]},
+    {"size_exempt": [{"kind": "file", "path": "a"}] * 2},
+])
+def test_scope_plan_rejects_invalid_or_ambiguous_rules(scope):
+    with pytest.raises(ValueError):
+        cli.normalize_task_spec({"sync_scope": scope}, update=True)
+
+
 def test_update_preview_does_not_assume_existing_direction(capsys):
     code, output = invoke(capsys, "task-update", "--task-id", "t1", "--name", "renamed", "--dry-run")
     assert code == 0
@@ -113,6 +146,67 @@ class Response:
 
     def getcode(self):
         return 200
+
+
+def test_scope_preview_posts_only_to_preview_with_pinned_account(tmp_path, monkeypatch, capsys):
+    spec = tmp_path / "preview.json"
+    payload = {"task_id": "t", "local_path": str(tmp_path), "sync_scope": {"mode": "selected"},
+               "default_max_upload_mib": 42}
+    spec.write_text(json.dumps(payload), encoding="utf-8")
+    def send(req, **kwargs):
+        if req.full_url.endswith("/accounts"):
+            return Response([{"id": "a"}, {"id": "b"}])
+        assert req.get_header("X-larksync-account-id") == "a"
+        assert req.full_url.endswith("/sync/tasks/scope-preview")
+        assert req.get_method() == "POST" and json.loads(req.data) == payload
+        assert kwargs["timeout"] > 15
+        return Response({"data": {"eligible_count": 0}})
+    monkeypatch.setattr(cli.request, "urlopen", send)
+    code, output = invoke(capsys, "--account-id", "a", "task-scope-preview", "--spec-file", str(spec))
+    assert code == 0 and output["result"]["data"] == {"eligible_count": 0}
+
+
+def test_scope_preview_rejects_empty_response(tmp_path, monkeypatch, capsys):
+    spec = tmp_path / "preview.json"
+    spec.write_text(json.dumps({"local_path": str(tmp_path), "sync_scope": {}}), encoding="utf-8")
+    monkeypatch.setattr(cli.request, "urlopen", lambda req, **kw: Response(
+        [{"id": "a"}] if req.full_url.endswith("/accounts") else {}
+    ))
+    code, output = invoke(capsys, "task-scope-preview", "--spec-file", str(spec))
+    assert code == 1 and output["error_code"] == "INVALID_RESPONSE"
+
+
+def test_old_backend_cannot_ignore_upload_limits_or_scope(tmp_path, monkeypatch, capsys):
+    spec = tmp_path / "update.json"
+    spec.write_text('{"sync_scope":{"mode":"selected"}}', encoding="utf-8")
+    def send(req, **kwargs):
+        assert req.full_url.endswith("/openapi.json") and req.get_method() == "GET"
+        return Response({"components": {"schemas": {}}})
+    monkeypatch.setattr(cli.request, "urlopen", send)
+    for args in (["task-update", "--task-id", "t", "--spec-file", str(spec)],
+                 ["config-set", "--default-max-upload-mib", "12"]):
+        code, output = invoke(capsys, *args)
+        assert code == 1 and output["error_code"] == "INCOMPATIBLE_BACKEND"
+
+
+def test_scope_and_limit_updates_require_matching_contract(tmp_path, monkeypatch, capsys):
+    spec = tmp_path / "update.json"
+    spec.write_text('{"sync_scope":{}}', encoding="utf-8")
+    writes = []
+    def send(req, **kwargs):
+        if req.full_url.endswith("/openapi.json"):
+            return Response({"components": {"schemas": {
+                "SyncTaskUpdateRequest": {"properties": {"sync_scope": {}}},
+                "ConfigUpdateRequest": {"properties": {"default_max_upload_mib": {}}},
+            }}})
+        if req.full_url.endswith("/accounts"):
+            return Response([{"id": "a"}])
+        writes.append((req.get_method(), json.loads(req.data)))
+        return Response(json.loads(req.data))
+    monkeypatch.setattr(cli.request, "urlopen", send)
+    assert invoke(capsys, "task-update", "--task-id", "t", "--spec-file", str(spec))[0] == 0
+    assert invoke(capsys, "config-set", "--default-max-upload-mib", "12")[0] == 0
+    assert writes == [("PATCH", {"sync_scope": {}}), ("PUT", {"default_max_upload_mib": 12})]
 
 
 def test_multia_account_requires_choice_before_write(monkeypatch, capsys):

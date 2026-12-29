@@ -1,4 +1,4 @@
-import type { MdSyncMode, CloudSelection } from "../types";
+import type { MdSyncMode, CloudSelection, SyncScope } from "../types";
 
 export type NewTaskPayloadInput = {
   taskName: string;
@@ -13,6 +13,7 @@ export type NewTaskPayloadInput = {
   taskDeletePolicy: "off" | "safe" | "strict";
   taskDeleteGraceMinutes: string;
   taskEnabled: boolean;
+  taskScope?: SyncScope;
 };
 
 export type NewTaskRiskLevel = {
@@ -82,5 +83,6 @@ export function buildCreateTaskPayload(input: NewTaskPayloadInput): Record<strin
         ? 0
         : Math.max(0, Number.parseInt(input.taskDeleteGraceMinutes || "0", 10) || 0),
     enabled: input.taskEnabled,
+    ...(input.taskScope && { sync_scope: input.taskScope }),
   };
 }

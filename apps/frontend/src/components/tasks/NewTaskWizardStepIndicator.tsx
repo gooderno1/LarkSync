@@ -20,7 +20,7 @@ export function NewTaskWizardStepIndicator({
     { num: 1, label: "选择本地目录", icon: IconFolder, done: Boolean(taskLocalPath.trim()) },
     { num: 2, label: "选择云端目录", icon: IconCloud, done: Boolean(taskCloudToken.trim()) },
     { num: 3, label: "同步模式", icon: IconArrowRightLeft, done: step > 3 },
-    { num: 4, label: "删除与忽略", icon: IconFolder, done: step > 4 },
+    { num: 4, label: "范围、删除与忽略", icon: IconFolder, done: step > 4 },
     { num: 5, label: "确认", icon: IconCloud, done: false },
   ];
 

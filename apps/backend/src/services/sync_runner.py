@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 from contextlib import AsyncExitStack, suppress, contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable
@@ -31,6 +32,7 @@ from src.services.file_uploader import FileUploader
 from src.services.file_writer import FileWriter
 from src.services.feishu_client import activate_cloud_root_scope, reset_cloud_root_scope
 from src.services.markdown_blocks import hash_block, split_markdown_blocks
+from src.services.markdown_identity import direction_allowed
 from src.services.path_sanitizer import sanitize_filename, sanitize_path_segment
 from src.services.import_task_service import ImportTaskService
 from src.services.export_task_service import ExportTaskResult, ExportTaskService
@@ -49,7 +51,7 @@ from src.services.sync_download_orchestration_service import (
 )
 from src.services.sync_link_service import SyncLinkItem, SyncLinkService, stream_local_signatures
 from src.services.download_manifest import MIRROR_FOLDER_NAME as _CLOUD_MD_MIRROR_FOLDER_NAME
-from src.services.sync_path_upload_service import SyncPathUploadService
+from src.services.sync_path_upload_service import SyncPathUploadService, upload_limit_message
 from src.services.sync_path_policy import iter_sync_local_files, should_ignore_sync_path
 from src.services.sync_cloud_folder_service import SyncCloudFolderService
 from src.services.sync_markdown_cloud_doc_service import SyncMarkdownCloudDocService
@@ -70,6 +72,7 @@ from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import (
     effective_sync_mode, path_supports_direction, task_supports_direction, task_for_path,
 )
+from src.services.sync_scope import exceeds_upload_limit, in_scope, is_scope_ancestor
 from src.services.sync_tombstone_service import SyncTombstoneService
 from src.services.sync_upload_orchestration_service import (
     SyncUploadOrchestrationService,
@@ -103,6 +106,7 @@ _MD_SYNC_MODE_VALUES = {
 _STARTUP_ADD_ONLY_THRESHOLD_SECONDS = 48 * 3600
 STARTUP_HASH_FILES = 128
 STARTUP_HASH_BYTES = 32 * 1024 * 1024
+_limit_skips: ContextVar[list[Path] | None] = ContextVar("limit_skips", default=None)
 
 _CHECK_ONLY_EVENT_STATUSES = {
     "queued",
@@ -240,6 +244,7 @@ class SyncTaskRunner:
             build_download_candidate=lambda *args, **kwargs: self._build_download_candidate(*args, **kwargs),
             hydrate_export_sub_ids=lambda *args, **kwargs: self._hydrate_export_sub_ids(*args, **kwargs),
             should_ignore_path=lambda *args, **kwargs: self._should_ignore_path(*args, **kwargs),
+            skip_cloud_folder=self._skip_cloud_folder,
             select_download_candidates=lambda *args, **kwargs: self._select_download_candidates(*args, **kwargs),
             matches_download_selection=lambda *args, **kwargs: self._matches_download_selection(*args, **kwargs),
             build_cloud_folder_paths=lambda *args, **kwargs: self._build_cloud_folder_paths(*args, **kwargs),
@@ -551,6 +556,8 @@ class SyncTaskRunner:
         task: SyncTaskItem,
         path: Path,
     ) -> SyncTaskStatus:
+        if in_scope(task, path) and exceeds_upload_limit(task, path):
+            raise ValueError(upload_limit_message(task))
         if self._should_ignore_path(task, path) or not path_supports_direction(task, path, "upload"):
             raise ValueError("当前对象同步规则禁止上传，请先调整任务设置")
         return await self._run_manual_resolution(
@@ -777,7 +784,7 @@ class SyncTaskRunner:
             link for link in reviews
             if Path(link.local_path) not in quiet
             and not self._should_ignore_path(task, Path(link.local_path))
-            and path_supports_direction(task, Path(link.local_path), "upload")
+            and direction_allowed(task, link, "upload")
         ]
         ready_paths = [path for path in ready_paths if str(path) in eligible and path not in pending_paths]
         keep = {str(path) for path in ready_paths} | {str(Path(link.local_path)) for link in review_items}
@@ -902,7 +909,7 @@ class SyncTaskRunner:
             begin_phase("checking", direction="upload", total=len(items))
             for link in sorted(items, key=review_order):
                 path = Path(link.local_path)
-                if already_reviewed(path):
+                if already_reviewed(path) or not direction_allowed(task, link, "upload"):
                     continue
                 status.total_files += 1
                 with runtime_item(link.local_path):
@@ -1527,7 +1534,7 @@ class SyncTaskRunner:
     ) -> None:
         self._task_meta[task.id] = task
         runtime = self._resolve_upload_runtime_services()
-        with runtime_scope(status.runtime):
+        with runtime_scope(status.runtime), self._report_scan_limits(task, status):
             await self._upload_orchestration_service.run_upload(
                 task=task,
                 status=status,
@@ -1615,7 +1622,9 @@ class SyncTaskRunner:
         force: bool = False,
         create_document: bool = False,
     ) -> None:
-        with runtime_operation("updating_document"), upload_snapshot(path):
+        with runtime_operation("updating_document"), upload_snapshot(path) as snapshot:
+            if self._path_upload_service.skip_restricted(task, status, path, snapshot=snapshot):
+                return
             await self._markdown_upload_service.upload_markdown(
                 task,
                 status,
@@ -1964,8 +1973,9 @@ class SyncTaskRunner:
                     signatures[key] = (size, mtime, digest)
         changed: list[Path] = []
         filtered_count = 0
-        eligible = [path for path in paths if not self._should_ignore_path(task, path)
-                    and path_supports_direction(task, path, "upload")]
+        with self._report_scan_limits(task):
+            eligible = [path for path in paths if not self._should_ignore_path(task, path)
+                        and self._eligible_local_upload(task, path)]
         begin_phase("checking", direction="upload", total=len(eligible))
         for path in eligible:
             with runtime_item(str(path)):
@@ -2190,7 +2200,9 @@ class SyncTaskRunner:
         *,
         force: bool = False,
     ) -> None:
-        with runtime_operation("transferring_file"), upload_snapshot(path):
+        with runtime_operation("transferring_file"), upload_snapshot(path) as snapshot:
+            if self._path_upload_service.skip_restricted(task, status, path, snapshot=snapshot):
+                return
             await self._path_upload_service.upload_file(
                 task,
                 status,
@@ -2265,6 +2277,46 @@ class SyncTaskRunner:
             record_event=self._record_event,
         )
 
+    @contextmanager
+    def _report_scan_limits(self, task: SyncTaskItem, status: SyncTaskStatus | None = None):
+        """Collect in the scan thread and publish to the event pipeline on the owner loop."""
+        blocked: list[Path] = []
+        marker = _limit_skips.set(blocked)
+        try:
+            yield
+        finally:
+            _limit_skips.reset(marker)
+        if not blocked:
+            return
+        # A background scan has no run yet. Keep its notes in the task log
+        # without altering a previous run's totals or starting a cloud transfer.
+        display = status
+        if display is None:
+            previous = self._statuses.setdefault(task.id, SyncTaskStatus(task_id=task.id))
+            display = SyncTaskStatus(task_id=task.id, last_files=previous.last_files)
+        if status is not None:
+            status.total_files += len(blocked)
+            status.skipped_files += len(blocked)
+        for path in blocked[:25]:
+            self._record_event(display, SyncFileEvent(
+                path=str(path), status="skipped", message=upload_limit_message(task),
+            ), task)
+        if len(blocked) > 25:
+            self._record_event(display, SyncFileEvent(
+                path=task.local_path, status="skipped",
+                message=f"另有 {len(blocked) - 25} 项未上传。{upload_limit_message(task)}",
+            ), task)
+
+    @staticmethod
+    def _eligible_local_upload(task: SyncTaskItem, path: Path) -> bool:
+        if path_supports_direction(task, path, "upload"):
+            return True
+        blocked = _limit_skips.get()
+        if (blocked is not None and path_supports_direction(task, path, "upload", check_size=False)
+                and exceeds_upload_limit(task, path)):
+            blocked.append(path)
+        return False
+
     def _iter_local_files(self, task: SyncTaskItem) -> Iterable[Path]:
         root = Path(task.local_path)
         if not root.exists():
@@ -2272,7 +2324,7 @@ class SyncTaskRunner:
         return (
             path for path in iter_sync_local_files(
                 root, should_ignore=lambda path: self._should_ignore_path(task, path),
-            ) if path_supports_direction(task, path, "upload")
+            ) if self._eligible_local_upload(task, path)
         )
 
     async def _scan_for_unlinked_files(self, task: SyncTaskItem) -> int:
@@ -2334,7 +2386,8 @@ class SyncTaskRunner:
                     candidates.append(path)
             return candidates, deferred
 
-        candidates, deferred = await asyncio.to_thread(_collect_candidates)
+        with self._report_scan_limits(task):
+            candidates, deferred = await asyncio.to_thread(_collect_candidates)
         if not root.is_dir():
             raise FileNotFoundError("扫描期间同步目录已离线")
         if generation != self._scan_generation.get(task.id, 0):
@@ -2380,6 +2433,8 @@ class SyncTaskRunner:
             for path, digest in batch:
                 if not path.resolve().is_relative_to(root.resolve()):
                     continue
+                if not path_supports_direction(task, path, "upload"):
+                    continue
                 if self._startup_changed(path, digest):
                     changed.append(path)
             return changed
@@ -2404,6 +2459,22 @@ class SyncTaskRunner:
                 self._startup_audits.pop(task.id)
 
     def _should_ignore_path(self, task: SyncTaskItem, path: Path) -> bool:
+        if not in_scope(task, path) and not is_scope_ancestor(task, path):
+            return True
+        return self._ignored_by_task(task, path)
+
+    def _skip_cloud_folder(self, task: SyncTaskItem, path: Path) -> bool:
+        # Other branches can still propagate deletes in a partially selected
+        # task. List metadata so a move into an excluded branch stays visible.
+        # Download, binding and review still apply the full path restrictions.
+        scope = task.sync_scope
+        if (scope.mode == "selected" and scope.root
+                and self._resolve_delete_policy(task)[0] != DeletePolicy.off):
+            return self._ignored_by_task(task, path)
+        return self._should_ignore_path(task, path)
+
+    @staticmethod
+    def _ignored_by_task(task: SyncTaskItem, path: Path) -> bool:
         from src.core.paths import data_dir
         if path.absolute().is_relative_to(data_dir() / "history"):
             return True
@@ -2561,6 +2632,10 @@ class SyncTaskRunner:
         )
 
     async def _handle_local_event(self, task: SyncTaskItem, event: FileChangeEvent) -> None:
+        with self._report_scan_limits(task):
+            await self._dispatch_local_event(task, event)
+
+    async def _dispatch_local_event(self, task: SyncTaskItem, event: FileChangeEvent) -> None:
         if not task_supports_direction(task, "upload"):
             return
         path = Path(event.dest_path or event.src_path)
@@ -2590,14 +2665,14 @@ class SyncTaskRunner:
 
                 moved_files = await asyncio.to_thread(_collect_destination_files)
                 for moved_path in moved_files:
-                    if not self._should_ignore_path(task, moved_path) and path_supports_direction(task, moved_path, "upload"):
+                    if not self._should_ignore_path(task, moved_path) and self._eligible_local_upload(task, moved_path):
                         self.queue_local_change(
                             task.id,
                             moved_path,
                             changed_at=event.timestamp,
                         )
                 return
-            if path_supports_direction(task, path, "upload"):
+            if self._eligible_local_upload(task, path):
                 self.queue_local_change(task.id, path, changed_at=event.timestamp)
             return
         if self._should_ignore_path(task, path):
@@ -2605,7 +2680,7 @@ class SyncTaskRunner:
         if event.event_type == "deleted":
             # 原子替换可能只留下删除通知。按当前文件状态重查，不能用旧事件删云端。
             if path.is_file():
-                if not path.is_symlink() and path_supports_direction(task, path, "upload"):
+                if not path.is_symlink() and self._eligible_local_upload(task, path):
                     self.queue_local_change(task.id, path, changed_at=event.timestamp)
                 return
             if not root.is_dir():
@@ -2640,7 +2715,7 @@ class SyncTaskRunner:
             return
         if event.is_directory:
             return
-        if path_supports_direction(task, path, "upload"):
+        if self._eligible_local_upload(task, path):
             self.queue_local_change(task.id, path, changed_at=event.timestamp)
 
     async def _apply_block_update(

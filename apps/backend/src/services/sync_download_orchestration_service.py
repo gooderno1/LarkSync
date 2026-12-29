@@ -33,6 +33,7 @@ from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_runtime import begin_phase, observe_item, advance_item
 from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import path_supports_direction, task_for_path
+from src.services.sync_scope import exceeds_upload_limit, in_scope, upload_limit_mib
 from src.services.transcoder import DocxTranscoder
 from src.services.transfer_guard import fingerprint, install_download, stage_download, LocalChangeError
 
@@ -119,6 +120,7 @@ class SyncDownloadOrchestrationService:
         silence_path: SilencePathFn,
         process_pending_deletes: ProcessPendingDeletesFn,
         write_markdown: WriteMarkdownFn,
+        skip_cloud_folder: ShouldIgnorePathFn | None = None,
     ) -> None:
         self._add_conflict = add_conflict
         self._export_extension_map = export_extension_map
@@ -130,6 +132,7 @@ class SyncDownloadOrchestrationService:
         self._build_download_candidate = build_download_candidate
         self._hydrate_export_sub_ids = hydrate_export_sub_ids
         self._should_ignore_path = should_ignore_path
+        self._skip_cloud_folder = skip_cloud_folder or should_ignore_path
         self._select_download_candidates = select_download_candidates
         self._matches_download_selection = matches_download_selection
         self._build_cloud_folder_paths = build_cloud_folder_paths
@@ -164,9 +167,10 @@ class SyncDownloadOrchestrationService:
         try:
             manifest = DownloadManifest(lambda node, folder: self._build_download_candidate(task, node, folder))
             begin_phase("scanning_cloud", direction="download")
+            skip_folder = self._skip_cloud_folder if allow_deletes else self._should_ignore_path
             tree = await runtime.drive_service.scan_folder(
                 task.cloud_folder_token, name=task.name or "同步根目录", on_file=manifest.on_file,
-                skip_folder=lambda parts: self._should_ignore_path(
+                skip_folder=lambda parts: skip_folder(
                     task, Path(task.local_path).joinpath(*(sanitize_path_segment(part) for part in parts)),
                 ),
             )
@@ -267,7 +271,10 @@ class SyncDownloadOrchestrationService:
             # A rejected or ignored live path cannot be reintroduced as a stale
             # reference. Only absent, unambiguous legacy links can fill gaps.
             link_map = self._merge_synced_link_map(
-                link_map, [link for link in persisted_links if link.cloud_token not in seen_tokens],
+                link_map, [
+                    link for link in persisted_links
+                    if link.cloud_token not in seen_tokens and in_scope(task, Path(link.local_path))
+                ],
             )
             del known_bindings, seen_tokens
             if allow_deletes and not (selected_paths or selected_cloud_tokens):
@@ -471,6 +478,23 @@ class SyncDownloadOrchestrationService:
                 raise LocalChangeError("下载目标超出本地同步目录")
             if persisted and (persisted.cloud_token != effective_token or persisted.cloud_type != effective_type):
                 raise LocalChangeError("相同路径对应不同的云端文件，等待核对")
+            # The upload cap is not a download cap. A new remote file or one
+            # matching the previous local baseline may still be downloaded.
+            # Never use a forced conflict choice to discard a suppressed edit.
+            baseline = persisted.local_hash if persisted else None
+            over_limit = exceeds_upload_limit(task, target_path)
+            before = None
+            if (over_limit and baseline) or (not over_limit and not (persisted and persisted.review_pending)):
+                before = await asyncio.to_thread(fingerprint, target_path)
+            if ((over_limit or exceeds_upload_limit(task, target_path))
+                    and (not baseline or before != baseline or (persisted and persisted.publication_pending))):
+                status.skipped_files += 1
+                self._record_event(status, SyncFileEvent(
+                    path=str(target_path), status="skipped",
+                    message=(f"本地文件超过上传上限 {upload_limit_mib(task)} MiB 且内容未经确认，"
+                             "保留本地文件，跳过下载覆盖"),
+                ), original_task)
+                return
             if persisted and persisted.review_pending:
                 event = await review_binding(
                     original_task, persisted, runtime.link_service, runtime.drive_service,
@@ -480,8 +504,6 @@ class SyncDownloadOrchestrationService:
                 count_review(status, event)
                 self._record_event(status, event, original_task)
                 return
-            baseline = persisted.local_hash if persisted else None
-            before = fingerprint(target_path)
             explicit = forced and status.trigger_source == "conflict_resolution"
             live_revision = None
             expected_revision = parse_revision(persisted.cloud_revision) if persisted else None

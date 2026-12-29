@@ -33,7 +33,7 @@ class SchemaMigration:
     upgrade: MigrationFn
 
 
-CURRENT_SCHEMA_VERSION = 17
+CURRENT_SCHEMA_VERSION = 18
 
 
 def create_engine(database_url: Optional[str] = None) -> AsyncEngine:
@@ -963,6 +963,12 @@ async def _apply_schema_v17(conn) -> None:
         )
 
 
+async def _apply_schema_v18(conn) -> None:
+    await _ensure_column(
+        conn, table="sync_tasks", column="sync_scope", column_type="TEXT", default_value=None,
+    )
+
+
 _SCHEMA_MIGRATIONS = [
     SchemaMigration(
         version=1,
@@ -1048,6 +1054,11 @@ _SCHEMA_MIGRATIONS = [
         version=17,
         description="分开记录待核对、保护拦截和实际失败，保留历史运行汇总及核对进度",
         upgrade=_apply_schema_v17,
+    ),
+    SchemaMigration(
+        version=18,
+        description="保存任务同步范围、单文件上传上限和大小豁免，保留既有任务启停状态",
+        upgrade=_apply_schema_v18,
     ),
 ]
 

@@ -9,6 +9,7 @@ from loguru import logger
 
 from src.services.feishu_client import FeishuClient
 from src.services.account_runtime import current_open_base_url
+from src.services.sync_path_mode import allows_resource_upload
 
 
 class MediaUploadError(RuntimeError):
@@ -33,11 +34,15 @@ class MediaUploader:
         parent_type: str | None = None,
     ) -> str:
         path = Path(file_path)
+        if not allows_resource_upload(path):
+            raise MediaUploadError("图片不符合任务同步范围或上传上限，停止上传")
         if not path.exists():
             raise MediaUploadError(f"图片不存在: {path}")
         file_bytes = path.read_bytes()
         if not file_bytes:
             raise MediaUploadError("图片大小不能为空")
+        if not allows_resource_upload(path, size=len(file_bytes)):
+            raise MediaUploadError("读取后的图片不符合任务同步范围或上传上限，停止上传")
 
         logger.info(
             "上传图片: path={} parent_node={} parent_type={}",

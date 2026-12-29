@@ -114,7 +114,7 @@ class SyncDeleteSyncService:
         if not link or link.pair_role or delete_protected(link):
             return False
         if self._should_ignore_path(task, local_path) or not can_delete_path(
-            task, local_path, "upload", is_directory=link.cloud_type == "folder",
+            task, local_path, "upload", is_directory=link.cloud_type == "folder", local_size=link.local_size,
         ):
             return False
         expire_at = time.time() + grace_seconds
@@ -211,7 +211,7 @@ class SyncDeleteSyncService:
                 continue
             local_path = Path(link.local_path)
             if self._should_ignore_path(task, local_path) or not can_delete_path(
-                task, local_path, "upload", is_directory=link.cloud_type == "folder",
+                task, local_path, "upload", is_directory=link.cloud_type == "folder", local_size=link.local_size,
             ):
                 continue
             if local_path.exists():
@@ -285,7 +285,10 @@ class SyncDeleteSyncService:
                 continue
             if self._should_ignore_path(task, Path(link.local_path)):
                 continue
-            if not can_delete_path(task, Path(link.local_path), "download", is_directory=link.cloud_type == "folder"):
+            if not can_delete_path(
+                task, Path(link.local_path), "download",
+                is_directory=link.cloud_type == "folder", local_size=link.local_size,
+            ):
                 continue
             if (
                 known_cloud_tokens
@@ -407,6 +410,21 @@ class SyncDeleteSyncService:
                         continue
                     from src.services.markdown_identity import direction_allowed
                     direction = "upload" if tombstone.source == "local" else "download"
+                    # Re-evaluate current policy before recovery or recursive traversal. A
+                    # vanished file still has a size in its last verified binding.
+                    if not can_delete_path(
+                        task, local_path, direction,
+                        is_directory=binding.cloud_type == "folder", local_size=binding.local_size,
+                    ):
+                        await self._tombstone_service.mark_status(
+                            tombstone.id, status="cancelled", reason="当前对象同步规则禁止该方向删除",
+                        )
+                        record_event(
+                            status,
+                            SyncFileEvent(path=str(local_path), status="skipped", message="对象规则已变更，取消删除联动"),
+                            task,
+                        )
+                        continue
                     multiple = ownership[binding.cloud_token] > 1
                     blocked = delete_protected(binding) or bool(binding.pair_role) or not direction_allowed(task,binding,direction)
                     if tombstone.cloud_type == "folder":
@@ -414,6 +432,10 @@ class SyncDeleteSyncService:
                             if Path(child.local_path).is_relative_to(local_path) and (
                                 ownership[child.cloud_token] > 1 or delete_protected(child)
                                 or bool(child.pair_role) or not direction_allowed(task,child,direction)
+                                or not can_delete_path(
+                                    task, Path(child.local_path), direction,
+                                    is_directory=child.cloud_type == "folder", local_size=child.local_size,
+                                )
                             ):
                                 multiple = multiple or ownership[child.cloud_token] > 1
                                 blocked = True
@@ -441,18 +463,6 @@ class SyncDeleteSyncService:
                         continue
                     if tombstone.cloud_type != "folder":
                         recover_swap(task.id, local_path)
-                    if not can_delete_path(
-                        task, local_path, direction, is_directory=tombstone.cloud_type == "folder",
-                    ):
-                        await self._tombstone_service.mark_status(
-                            tombstone.id, status="cancelled", reason="当前对象同步规则禁止该方向删除",
-                        )
-                        record_event(
-                            status,
-                            SyncFileEvent(path=str(local_path), status="skipped", message="对象规则已变更，取消删除联动"),
-                            task,
-                        )
-                        continue
                     if tombstone.source == "cloud" and known_cloud_tokens is None:
                         # The upload path did not perform a complete remote scan.
                         continue
@@ -701,6 +711,9 @@ class SyncDeleteSyncService:
                         natural_path(path, item.type, item.name) != path)
                     or delete_protected(link) or link.pair_role or link.via_shortcut
                     or not direction_allowed(task, link, "upload")
+                    or not can_delete_path(
+                        task, path, "upload", is_directory=link.cloud_type == "folder", local_size=link.local_size,
+                    )
                 ):
                     raise IdentityChanged("云端目录中有变动或受保护的对象")
                 if item.type == "folder":

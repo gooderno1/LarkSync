@@ -14,10 +14,15 @@ function ModeOptions() {
   return <><option value="bidirectional">双向同步</option><option value="download_only">仅下载</option><option value="upload_only">仅上传</option></>;
 }
 
-function TaskEntryBrowser({ task, rules, onSelect }: {
+export function TaskEntryBrowser({ task, rules, onSelect, foldersOnly = false, startDirectory }: {
   task: SyncTask; rules: PathSyncRule[]; onSelect: (entry: SyncTaskEntry) => void;
+  foldersOnly?: boolean;
+  startDirectory?: string;
 }) {
-  const [directory, setDirectory] = useState("");
+  const [directory, setDirectory] = useState(() => {
+    try { return startDirectory ? normalizeRulePath(startDirectory) : ""; }
+    catch { return ""; }
+  });
   const [search, setSearch] = useState("");
   const [offset, setOffset] = useState(0);
   const accountId = task.account_id || "";
@@ -48,9 +53,9 @@ function TaskEntryBrowser({ task, rules, onSelect }: {
             const Icon = entry.kind === "folder" ? IconFolder : IconFileText;
             return <div className="flex items-center gap-2 py-2" key={entry.path}>
               <Icon className="h-4 w-4 shrink-0 text-[#3370ff]" />
-              <button type="button" className="min-w-0 flex-1 truncate text-left text-xs text-[#334762] hover:text-[#3370ff]" title={entry.path} onClick={() => entry.kind === "folder" ? navigate(entry.path) : onSelect(entry)}>{entry.path.split("/").slice(-1)[0]}</button>
+              <button type="button" disabled={foldersOnly && entry.kind !== "folder"} className="min-w-0 flex-1 truncate text-left text-xs text-[#334762] hover:text-[#3370ff] disabled:opacity-50" title={entry.path} onClick={() => entry.kind === "folder" ? navigate(entry.path) : onSelect(entry)}>{entry.path.split("/").slice(-1)[0]}</button>
               <span className="shrink-0 text-[11px] text-[#52657a]">{modeLabels[effectivePathSyncMode(task.sync_mode, rules, entry.path)]}</span>
-              <button className={buttonClass} aria-label={`选择 ${entry.path}`} type="button" onClick={() => onSelect(entry)}>选择</button>
+              <button className={buttonClass} disabled={foldersOnly && entry.kind !== "folder"} aria-label={`选择 ${entry.path}`} type="button" onClick={() => onSelect(entry)}>选择</button>
             </div>;
           })}
         </div>

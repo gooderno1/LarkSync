@@ -9,9 +9,11 @@ from pydantic import BaseModel, Field
 from src.core.config import (
     AppConfig,
     ConfigManager,
+    DEFAULT_MAX_UPLOAD_MIB,
     DeletePolicy,
     SyncIntervalUnit,
     SyncMode,
+    UploadLimitMiB,
 )
 
 
@@ -39,6 +41,7 @@ class ConfigResponse(BaseModel):
     last_update_check: float = 0.0
     allow_dev_to_stable: bool = False
     upload_md_to_cloud: bool = False
+    default_max_upload_mib: UploadLimitMiB = DEFAULT_MAX_UPLOAD_MIB
     device_display_name: str = "当前设备"
     delete_policy: DeletePolicy = DeletePolicy.safe
     delete_grace_minutes: int = 30
@@ -69,6 +72,7 @@ class ConfigResponse(BaseModel):
             last_update_check=config.last_update_check,
             allow_dev_to_stable=config.allow_dev_to_stable,
             upload_md_to_cloud=config.upload_md_to_cloud,
+            default_max_upload_mib=config.default_max_upload_mib,
             device_display_name=config.device_display_name,
             delete_policy=config.delete_policy,
             delete_grace_minutes=config.delete_grace_minutes,
@@ -98,6 +102,7 @@ class ConfigUpdateRequest(BaseModel):
     update_check_interval_hours: int | None = None
     allow_dev_to_stable: bool | None = None
     upload_md_to_cloud: bool | None = None
+    default_max_upload_mib: UploadLimitMiB | None = None
     device_display_name: str | None = None
     delete_policy: DeletePolicy | None = None
     delete_grace_minutes: int | None = None
@@ -180,6 +185,9 @@ async def update_config(payload: ConfigUpdateRequest) -> ConfigResponse:
 
     if payload.upload_md_to_cloud is not None:
         data["upload_md_to_cloud"] = bool(payload.upload_md_to_cloud)
+
+    if payload.default_max_upload_mib is not None:
+        data["default_max_upload_mib"] = payload.default_max_upload_mib
 
     _apply_str(data, "device_display_name", payload.device_display_name)
 

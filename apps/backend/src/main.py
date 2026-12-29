@@ -27,6 +27,7 @@ from src.api import (
     watcher_router,
 )
 from src.api.file_workspace import router as file_workspace_router
+from src.api.sync_scope_preview import router as scope_preview_router
 from src.api.sync_tasks import (
     event_store,
     runner as sync_runner,
@@ -433,6 +434,7 @@ def create_app(
     app.include_router(drive_router)
     app.include_router(watcher_router)
     app.include_router(events_router)
+    app.include_router(scope_preview_router)
     app.include_router(sync_router)
     app.include_router(file_workspace_router)
     app.include_router(system_router)

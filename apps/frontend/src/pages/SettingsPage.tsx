@@ -4,6 +4,7 @@
 
 import { useEffect, useState } from "react";
 import { useConfig } from "../hooks/useConfig";
+import { DEFAULT_UPLOAD_MIB, parseUploadLimit } from "../lib/syncScope";
 import { useTasks } from "../hooks/useTasks";
 import { useAuth } from "../hooks/useAuth";
 import { useAutostart } from "../hooks/useAutostart";
@@ -48,6 +49,7 @@ function SettingsLivePage() {
   const [deletePolicy, setDeletePolicy] = useState<"off" | "safe" | "strict">("safe");
   const [ignoreHiddenCachePaths, setIgnoreHiddenCachePaths] = useState(true);
   const [uploadValue, setUploadValue] = useState("60");
+  const [uploadLimit, setUploadLimit] = useState(String(DEFAULT_UPLOAD_MIB));
   const [uploadUnit, setUploadUnit] = useState("seconds");
   const [uploadTime, setUploadTime] = useState("01:00");
   const [downloadValue, setDownloadValue] = useState("1");
@@ -78,6 +80,7 @@ function SettingsLivePage() {
       setIgnoreHiddenCachePaths(Boolean(config.ignore_hidden_cache_paths));
     }
     if (config.upload_interval_value != null) setUploadValue(String(config.upload_interval_value));
+    setUploadLimit(String(config.default_max_upload_mib ?? DEFAULT_UPLOAD_MIB));
     if (config.upload_interval_unit) setUploadUnit(config.upload_interval_unit);
     if (config.upload_daily_time) setUploadTime(config.upload_daily_time);
     if (config.download_interval_value != null) setDownloadValue(String(config.download_interval_value));
@@ -173,7 +176,9 @@ function SettingsLivePage() {
     const dVal = downloadValue.trim() ? Number.parseFloat(downloadValue) : null;
 
     try {
+      const limit = parseUploadLimit(uploadLimit);
       await saveConfig({
+        ...(limit !== (config.default_max_upload_mib ?? DEFAULT_UPLOAD_MIB) && { default_max_upload_mib: limit }),
         sync_mode: syncMode,
         delete_policy: deletePolicy,
         upload_interval_value: uVal,
@@ -184,8 +189,10 @@ function SettingsLivePage() {
         download_daily_time: downloadUnit === "days" ? downloadTime.trim() || null : null,
       });
       toast("配置已保存", "success");
+      return true;
     } catch (err) {
       toast(err instanceof Error ? err.message : "保存失败", "danger");
+      return false;
     }
   };
 
@@ -202,8 +209,7 @@ function SettingsLivePage() {
   };
 
   const handleSaveAll = async () => {
-    await handleSave();
-    await handleSaveMoreSettings();
+    if (await handleSave()) await handleSaveMoreSettings();
   };
 
   const accountAction = async (accountId: string, action: "pause" | "resume" | "disconnect" | "remove") => {
@@ -345,7 +351,7 @@ function SettingsLivePage() {
         <button
           className="inline-flex h-9 items-center rounded-lg bg-[#3370FF] px-4 text-xs font-semibold text-white shadow-[0_10px_24px_rgba(51,112,255,0.22)] hover:bg-[#2563eb]"
           onClick={() => void handleSaveAll()}
-          disabled={saving}
+          disabled={saving || configLoading}
           type="button"
         >
           {saving ? "保存中" : "保存设置"}
@@ -434,6 +440,8 @@ function SettingsLivePage() {
             downloadEnabled={downloadEnabled}
             uploadValue={uploadValue}
             setUploadValue={setUploadValue}
+            uploadLimit={uploadLimit}
+            setUploadLimit={setUploadLimit}
             uploadUnit={uploadUnit}
             setUploadUnit={setUploadUnit}
             uploadTime={uploadTime}

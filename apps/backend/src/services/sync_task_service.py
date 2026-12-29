@@ -6,16 +6,17 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import Select, and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.core.config import ConfigManager, DeletePolicy
+from src.core.config import DEFAULT_MAX_UPLOAD_MIB, ConfigManager, DeletePolicy
 from src.core.device import current_device_id
 from src.core.account_context import current_account_id
 from src.core.security import get_token_store
 from src.db.models import Account, LEGACY_ACCOUNT_ID, SyncTask
 from src.db.session import get_session_maker
 from src.services.sync_path_mode import PathSyncRule, normalize_path_rules
+from src.services.sync_scope import SyncScope, normalize_sync_scope
 
 _OWNER_OPEN_ID_UNSET = object()
 _MD_SYNC_MODE_NATIVE = "native"
@@ -53,6 +54,9 @@ class SyncTaskItem:
     is_test: bool = False
     account_id: str = LEGACY_ACCOUNT_ID
     path_sync_rules: list[PathSyncRule] = field(default_factory=list)
+    sync_scope: SyncScope = field(default_factory=SyncScope)
+    default_max_upload_mib: int = DEFAULT_MAX_UPLOAD_MIB
+    sync_scope_error: str | None = None
 
 
 class SyncTaskValidationError(ValueError):
@@ -88,6 +92,7 @@ class SyncTaskService:
         md_sync_mode: str = _MD_SYNC_MODE_NATIVE,
         ignored_subpaths: list[str] | None = None,
         path_sync_rules: list[PathSyncRule | dict] | None = None,
+        sync_scope: SyncScope | dict | None = None,
         delete_policy: str | None = None,
         delete_grace_minutes: int | None = None,
         is_test: bool = False,
@@ -110,6 +115,9 @@ class SyncTaskService:
         )
         resolved_open_id = owner_open_id or self._effective_owner_open_id()
         resolved_rules = self._normalize_path_rules(clean_local_path, path_sync_rules or [])
+        resolved_scope = self._normalize_scope(
+            clean_local_path, sync_scope if sync_scope is not None else SyncScope()
+        )
         resolved_delete_policy, resolved_delete_grace = self._resolve_task_delete_settings(
             delete_policy=delete_policy,
             delete_grace_minutes=delete_grace_minutes,
@@ -127,6 +135,7 @@ class SyncTaskService:
             md_sync_mode=self._normalize_md_sync_mode(md_sync_mode),
             ignored_subpaths=self._serialize_ignored_subpaths(resolved_ignored_subpaths),
             path_sync_rules=json.dumps([rule.model_dump() for rule in resolved_rules], ensure_ascii=False),
+            sync_scope=resolved_scope.model_dump_json(),
             delete_policy=resolved_delete_policy,
             delete_grace_minutes=resolved_delete_grace,
             is_test=bool(is_test),
@@ -147,7 +156,7 @@ class SyncTaskService:
             )
             session.add(record)
             await session.commit()
-        return self._to_item(record)
+        return self.from_record(record)
 
     async def list_tasks(self) -> list[SyncTaskItem]:
         stmt = (
@@ -169,7 +178,7 @@ class SyncTaskService:
                     visible.append(record)
             if changed:
                 await session.commit()
-        return [self._to_item(record) for record in visible]
+        return [self.from_record(record) for record in visible]
 
     async def local_roots_for_protection(self) -> tuple[Path, ...]:
         """Private overlap check only. Include paused and disconnected accounts."""
@@ -177,9 +186,8 @@ class SyncTaskService:
             rows = await session.scalars(select(SyncTask.local_path).distinct())
             return tuple(Path(value).expanduser() for value in rows if value)
 
-    async def list_all_tasks(self) -> list[SyncTaskItem]:
-        """供调度器使用；UI 和公开 API 只能调用 ``list_tasks``。"""
-        stmt = (
+    def _schedulable_tasks(self) -> Select[tuple[SyncTask]]:
+        return (
             select(SyncTask)
             .outerjoin(Account, SyncTask.account_id == Account.id)
             .where(SyncTask.owner_device_id == self._owner_device_id)
@@ -193,11 +201,26 @@ class SyncTaskService:
                     ),
                 )
             )
-            .order_by(SyncTask.created_at.desc())
+        )
+
+    async def can_auto_start(self, item: SyncTaskItem) -> bool:
+        """Keep account pauses effective when a task is saved from the UI or CLI."""
+        if not item.enabled or item.account_id != self._account_id():
+            return False
+        stmt = self._schedulable_tasks().with_only_columns(SyncTask.id).where(
+            SyncTask.id == item.id,
+            SyncTask.account_id == item.account_id,
+            SyncTask.enabled.is_(True),
         )
         async with self._session_maker() as session:
+            return await session.scalar(stmt) is not None
+
+    async def list_all_tasks(self) -> list[SyncTaskItem]:
+        """供调度器使用；UI 和公开 API 只能调用 ``list_tasks``。"""
+        stmt = self._schedulable_tasks().order_by(SyncTask.created_at.desc())
+        async with self._session_maker() as session:
             result = await session.execute(stmt)
-            return [self._to_item(record) for record in result.scalars().all()]
+            return [self.from_record(record) for record in result.scalars().all()]
 
     async def get_task(self, task_id: str) -> SyncTaskItem | None:
         async with self._session_maker() as session:
@@ -209,7 +232,7 @@ class SyncTaskService:
                 return None
             if migrated:
                 await session.commit()
-            return self._to_item(record)
+            return self.from_record(record)
 
     async def update_task(
         self,
@@ -225,6 +248,7 @@ class SyncTaskService:
         md_sync_mode: str | None = None,
         ignored_subpaths: list[str] | None = None,
         path_sync_rules: list[PathSyncRule | dict] | None = None,
+        sync_scope: SyncScope | dict | None = None,
         delete_policy: str | None = None,
         delete_grace_minutes: int | None = None,
         is_test: bool | None = None,
@@ -266,6 +290,16 @@ class SyncTaskService:
                 target_local_path,
                 path_sync_rules if path_sync_rules is not None else self._parse_path_rules(record.path_sync_rules),
             )
+            current_scope, scope_error = self._parse_scope(record.sync_scope)
+            if scope_error:
+                if sync_scope is None and (enabled or target_local_path != record.local_path):
+                    raise SyncTaskValidationError(scope_error)
+                # Repairing a damaged scope must not silently reactivate the task.
+                record.enabled = False
+            if sync_scope is not None or target_local_path != record.local_path:
+                record.sync_scope = self._normalize_scope(
+                    target_local_path, sync_scope if sync_scope is not None else current_scope,
+                ).model_dump_json()
             await self._validate_task_mapping(
                 session=session,
                 local_path=target_local_path,
@@ -312,7 +346,7 @@ class SyncTaskService:
                 record.owner_open_id = open_id
             record.updated_at = time.time()
             await session.commit()
-            return self._to_item(record)
+            return self.from_record(record)
 
     async def delete_task(self, task_id: str) -> bool:
         async with self._session_maker() as session:
@@ -638,16 +672,18 @@ class SyncTaskService:
             return right[: len(left)] == left
         return left[: len(right)] == right
 
-    def _to_item(self, record: SyncTask) -> SyncTaskItem:
+    @classmethod
+    def from_record(cls, record: SyncTask) -> SyncTaskItem:
+        """Resolve the current global limit on every load, including scheduled runs."""
         config = ConfigManager.get().config
-        resolved_md_sync_mode = self._normalize_md_sync_mode(record.md_sync_mode)
+        resolved_md_sync_mode = cls._normalize_md_sync_mode(record.md_sync_mode)
         if not (record.md_sync_mode or "").strip():
             resolved_md_sync_mode = (
                 _MD_SYNC_MODE_ENHANCED
                 if bool(config.upload_md_to_cloud)
                 else _MD_SYNC_MODE_DOWNLOAD_ONLY
             )
-        resolved_policy = self._normalize_delete_policy(
+        resolved_policy = cls._normalize_delete_policy(
             record.delete_policy if record.delete_policy is not None else config.delete_policy.value
         )
         if record.delete_grace_minutes is None:
@@ -658,7 +694,8 @@ class SyncTaskService:
             resolved_grace = 0
         if resolved_policy == DeletePolicy.strict.value:
             resolved_grace = 0
-        ignored_subpaths = self._parse_ignored_subpaths(record.ignored_subpaths)
+        ignored_subpaths = cls._parse_ignored_subpaths(record.ignored_subpaths)
+        scope, scope_error = cls._parse_scope(record.sync_scope)
         return SyncTaskItem(
             id=record.id,
             account_id=record.account_id,
@@ -671,11 +708,14 @@ class SyncTaskService:
             update_mode=record.update_mode,
             md_sync_mode=resolved_md_sync_mode,
             ignored_subpaths=ignored_subpaths,
-            path_sync_rules=self._parse_path_rules(record.path_sync_rules),
+            path_sync_rules=cls._parse_path_rules(record.path_sync_rules),
+            sync_scope=scope,
+            default_max_upload_mib=config.default_max_upload_mib,
+            sync_scope_error=scope_error,
             delete_policy=resolved_policy,
             delete_grace_minutes=resolved_grace,
             is_test=bool(record.is_test),
-            enabled=record.enabled,
+            enabled=record.enabled and scope_error is None,
             created_at=record.created_at,
             updated_at=record.updated_at,
             last_run_at=record.last_run_at,
@@ -683,6 +723,26 @@ class SyncTaskService:
             owner_open_id=record.owner_open_id,
         )
 
+    @staticmethod
+    def _normalize_scope(root: str, scope: SyncScope | dict) -> SyncScope:
+        try:
+            return normalize_sync_scope(root, scope)
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise SyncTaskValidationError(str(exc)) from exc
+
+    @staticmethod
+    def _parse_scope(raw: str | None) -> tuple[SyncScope, str | None]:
+        # Only pre-v18 rows have NULL. A partially lost object must not inherit
+        # permissive defaults. All writes store the complete validated model.
+        if raw is None:
+            return SyncScope(), None
+        try:
+            scope = SyncScope.model_validate_json(raw)
+            if scope.model_fields_set == set(SyncScope.model_fields):
+                return scope, None
+        except (TypeError, ValueError):
+            pass
+        return SyncScope(mode="selected"), "同步范围配置损坏，任务已停用。请重新设置同步范围后再启用。"
 
     @staticmethod
     def _normalize_path_rules(root: str, rules: list[PathSyncRule | dict]) -> list[PathSyncRule]:

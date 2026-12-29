@@ -210,6 +210,7 @@ class SyncTask(Base):
     md_sync_mode: Mapped[str] = mapped_column(String, nullable=False, default="native")
     ignored_subpaths: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     path_sync_rules: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    sync_scope: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     delete_policy: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
     delete_grace_minutes: Mapped[int | None] = mapped_column(
         Integer,

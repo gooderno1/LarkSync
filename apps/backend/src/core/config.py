@@ -4,13 +4,17 @@ import json
 import os
 from enum import Enum
 from pathlib import Path
-from typing import ClassVar, Optional
+from typing import Annotated, ClassVar, Optional
 
 from loguru import logger
 from pydantic import BaseModel, Field
 
 from src.core.paths import data_dir
 from src.core.device import current_device_name
+
+UploadLimitMiB = Annotated[int, Field(strict=True, ge=1, le=1048576)]
+DEFAULT_MAX_UPLOAD_MIB = 256
+
 
 class SyncMode(str, Enum):
     bidirectional = "bidirectional"
@@ -130,6 +134,7 @@ class AppConfig(BaseModel):
     last_update_check: float = 0.0
     allow_dev_to_stable: bool = False
     upload_md_to_cloud: bool = False
+    default_max_upload_mib: UploadLimitMiB = DEFAULT_MAX_UPLOAD_MIB
     device_display_name: str = Field(default_factory=current_device_name)
     delete_policy: DeletePolicy = DeletePolicy.safe
     delete_grace_minutes: int = 30

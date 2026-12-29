@@ -18,6 +18,9 @@ import {
 import { deletePolicyLabel } from "../../lib/taskManagement";
 import { cn } from "../../lib/utils";
 import { PathSyncRulesEditor } from "./PathSyncRulesEditor";
+import { SyncScopeEditor } from "./SyncScopeEditor";
+import { useScopePreview } from "../../hooks/useScopePreview";
+import { DEFAULT_UPLOAD_MIB, scopeSummary, scopesEqual } from "../../lib/syncScope";
 import type { SyncTask } from "../../types";
 import {
   IconArrowDown,
@@ -68,7 +71,16 @@ export function TaskSettingsPanel({
   }, [task]);
 
   const uploadEnabled = syncModeSupportsUpload(draft.syncMode);
-  const changeCount = countTaskSettingsDraftChanges(baseline, draft);
+  const scopeChanged = !scopesEqual(draft.scope, baseline.scope);
+  const previewRequired = scopeChanged || Boolean(task.sync_scope_error);
+  const preview = useScopePreview(task.account_id ?? "", {
+    task_id: task.id, local_path: task.local_path, sync_mode: draft.syncMode,
+    md_sync_mode: draft.mdSyncMode, path_sync_rules: draft.pathSyncRules,
+    ignored_subpaths: task.ignored_subpaths ?? [],
+  }, draft.scope, JSON.stringify([task.updated_at, task.default_max_upload_mib]));
+  const repair = task.sync_scope_error && !scopeChanged && preview.data;
+  const changeCount = countTaskSettingsDraftChanges(baseline, draft) + (repair ? 1 : 0);
+  const canSave = changeCount > 0 && !saving && (!previewRequired || Boolean(preview.data));
   const risk = getTaskSettingsRisk(draft.syncMode, draft.deletePolicy, draft.pathSyncRules);
 
   useEffect(() => {
@@ -81,12 +93,13 @@ export function TaskSettingsPanel({
   };
 
   const handleSave = async () => {
-    if (changeCount === 0 || saving) return;
+    if (!canSave) return;
     setSaving(true);
     setSaveError(null);
     try {
       await onSave(buildTaskSettingsPatch(task, draft));
       setBaseline(draft);
+      preview.reset();
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : "保存失败，请检查连接后重试。");
     } finally {
@@ -103,7 +116,7 @@ export function TaskSettingsPanel({
             <span className="text-[#c9d8ec]">·</span>
             <span className="truncate text-sm font-medium text-[#334762]">{task.name || "未命名任务"}</span>
           </div>
-          <p className="mt-1 text-xs text-[#52657a]">调整内容流向、写入方式和删除联动，完成后统一保存。</p>
+          <p className="mt-1 text-xs text-[#52657a]">调整同步范围、内容流向、写入方式和删除联动，完成后统一保存。</p>
         </div>
         <button data-task-settings-close="true" aria-label="关闭任务设置" className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-[#c9d8ec] text-[#52657a] hover:bg-[#eef5ff] hover:text-[#3370ff] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3370ff]/40" onClick={onClose} type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-4 w-4"><path d="M18 6 6 18M6 6l12 12" /></svg>
@@ -134,6 +147,10 @@ export function TaskSettingsPanel({
               ))}
             </div>
           </section>
+
+          <SyncScopeEditor task={{ ...task, sync_mode: draft.syncMode, path_sync_rules: draft.pathSyncRules }}
+            defaultLimit={task.default_max_upload_mib} draft={draft.scope} onChange={(scope) => updateDraft("scope", scope)}
+            preview={preview} required={previewRequired} disabled={saving} />
 
           <PathSyncRulesEditor task={{ ...task, sync_mode: draft.syncMode }} rules={draft.pathSyncRules} onChange={(rules) => updateDraft("pathSyncRules", rules)} disabled={saving} />
 
@@ -205,20 +222,23 @@ export function TaskSettingsPanel({
           <dl className="mt-4 space-y-3 text-xs">
             {[
               ["内容流向", modeLabels[draft.syncMode] || draft.syncMode],
+              ["同步范围", scopeSummary(draft.scope)],
+              ["上传上限", `${draft.scope.max_upload_mib ?? task.default_max_upload_mib ?? DEFAULT_UPLOAD_MIB} MiB`],
               ["独立规则", `${draft.pathSyncRules.length} 项`],
               ["更新模式", updateModeLabels[draft.updateMode] || draft.updateMode],
               ["MD 模式", uploadEnabled ? mdSyncModeLabels[draft.mdSyncMode] : "不适用"],
               ["删除策略", deletePolicyLabel(draft.deletePolicy)],
-            ].map(([label, value]) => <div key={label} className="flex justify-between gap-3"><dt className="text-[#52657a]">{label}</dt><dd className="text-right font-medium text-[#102033]">{value}</dd></div>)}
+            ].map(([label, value]) => <div key={label} className="flex justify-between gap-3"><dt className="shrink-0 text-[#52657a]">{label}</dt><dd className="min-w-0 break-all text-right font-medium text-[#102033]">{value}</dd></div>)}
           </dl>
           <div className={cn("mt-4 rounded-lg border p-3", risk.tone === "safe" && "border-[#10b981]/25 bg-[#ecfdf5]", risk.tone === "warning" && "border-[#f59e0b]/35 bg-[#fffbeb]", risk.tone === "danger" && "border-[#f43f5e]/35 bg-[#fff1f2]")}>
             <p className={cn("text-xs font-semibold", risk.tone === "safe" ? "text-[#047857]" : risk.tone === "warning" ? "text-[#b45309]" : "text-[#be123c]")}>{risk.label}</p>
             <p className="mt-1 text-[11px] leading-5 text-[#52657a]">{risk.description}</p>
           </div>
           {saveError ? <p className="mt-3 text-xs text-[#be123c]">{saveError}</p> : null}
+          {previewRequired && !preview.data && <p className="mt-3 text-xs text-[#b45309]">保存前，请在同步范围中完成预览。</p>}
           <div className="mt-4 grid grid-cols-2 gap-2">
-            <button className="rounded-lg border border-[#c9d8ec] px-3 py-2 text-xs font-semibold text-[#334762] hover:bg-white disabled:cursor-not-allowed disabled:opacity-40" disabled={changeCount === 0 || saving} onClick={() => { setDraft(baseline); setSaveError(null); }} type="button">放弃更改</button>
-            <button className="rounded-lg bg-[#3370ff] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:cursor-not-allowed disabled:opacity-40" disabled={changeCount === 0 || saving} onClick={() => void handleSave()} type="button">{saving ? "保存中..." : "保存更改"}</button>
+            <button className="rounded-lg border border-[#c9d8ec] px-3 py-2 text-xs font-semibold text-[#334762] hover:bg-white disabled:cursor-not-allowed disabled:opacity-40" disabled={changeCount === 0 || saving} onClick={() => { setDraft(baseline); setSaveError(null); preview.reset(); }} type="button">放弃更改</button>
+            <button className="rounded-lg bg-[#3370ff] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:cursor-not-allowed disabled:opacity-40" disabled={!canSave} onClick={() => void handleSave()} type="button">{saving ? "保存中..." : "保存更改"}</button>
           </div>
           <details className="mt-4 border-t border-[#d7e4f5] pt-3">
             <summary className="cursor-pointer text-xs font-semibold text-[#52657a]">维护操作</summary>

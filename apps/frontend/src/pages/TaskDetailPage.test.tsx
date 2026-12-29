@@ -171,6 +171,8 @@ describe("TaskDetailPage smoke", () => {
     expect(html).toContain('data-task-detail-current-run="true"');
     expect(html).toContain('data-task-detail-history="true"');
     expect(html).toContain('data-task-detail-inspector="true"');
+    expect(html).toContain("同步范围");
+    expect(html).toContain("256 MiB");
     expect((html.match(/data-task-detail-inspector=/g) || [])).toHaveLength(1);
     expect((html.match(/data-task-detail-inspector-card=/g) || [])).toHaveLength(5);
     expect(html).toContain("overflow-y-auto");

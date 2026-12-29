@@ -21,9 +21,9 @@ from src.db.session import get_session_maker
 from src.services.file_downloader import FileDownloader
 from src.services.file_hash import calculate_file_hash
 from src.services.problem_service import ProblemReconcileResult, ProblemService
-from src.services.sync_path_mode import PathSyncRule, path_supports_direction
+from src.services.sync_path_mode import path_supports_direction
 from src.services.sync_path_policy import should_ignore_sync_path
-from src.services.sync_task_service import SyncTaskItem
+from src.services.sync_task_service import SyncTaskService
 
 
 @dataclass(frozen=True)
@@ -125,24 +125,17 @@ class ProblemFileVerificationService:
         path = (root / problem.object_path.replace("\\", "/")).resolve()
         if not path.is_relative_to(root) or not path.is_file():
             return None
-        ignored = json.loads(task.ignored_subpaths or "[]")
-        task_item = SyncTaskItem(
-            id=task.id, name=task.name, account_id=task.account_id,
-            local_path=task.local_path, cloud_folder_token=task.cloud_folder_token,
-            cloud_folder_name=task.cloud_folder_name, base_path=task.base_path,
-            sync_mode=task.sync_mode, update_mode=task.update_mode, enabled=task.enabled,
-            created_at=task.created_at, updated_at=task.updated_at, ignored_subpaths=ignored,
-            md_sync_mode=task.md_sync_mode,
-            path_sync_rules=[PathSyncRule.model_validate(item) for item in json.loads(task.path_sync_rules or "[]")],
-        )
-        if (path.suffix.lower() == ".md" and task.md_sync_mode == "download_only"
+        task_item = SyncTaskService.from_record(task)
+        if not task_item.enabled:
+            return None
+        if (path.suffix.lower() == ".md" and task_item.md_sync_mode == "download_only"
                 and task.sync_mode != "download_only"):
             return None
         ignore_hidden = self._ignore_hidden_cache_paths
         if ignore_hidden is None:
             ignore_hidden = ConfigManager.get().config.ignore_hidden_cache_paths
         if not path_supports_direction(task_item, path, "upload") or should_ignore_sync_path(
-            task_root=task.local_path, path=path, ignored_subpaths=ignored,
+            task_root=task.local_path, path=path, ignored_subpaths=task_item.ignored_subpaths,
             ignore_hidden_cache_paths=ignore_hidden,
         ):
             return None

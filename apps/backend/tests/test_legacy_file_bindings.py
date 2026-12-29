@@ -14,7 +14,7 @@ from test_sync_runner import (
     FakeTranscoder,
 )
 
-from src.db.session import dispose_engines, get_session_maker, init_db
+from src.db.session import CURRENT_SCHEMA_VERSION, dispose_engines, get_session_maker, init_db
 from src.services.drive_service import DriveFile, DriveFileList, DriveNode
 from src.services.sync_link_service import SyncLinkService
 from src.services.sync_path_mode import PathSyncRule
@@ -114,7 +114,7 @@ async def test_v14_migration_protects_old_docx_and_preserves_identity_once(tmp_p
             conn.execute("ALTER TABLE sync_links DROP COLUMN " + field)
     await init_db(url)
     await init_db(url)
-    backups = list(tmp_path.glob("pre.db.pre-v17-*.bak"))
+    backups = list(tmp_path.glob(f"pre.db.pre-v{CURRENT_SCHEMA_VERSION}-*.bak"))
     assert len(backups) == 1
     with sqlite3.connect(backups[0]) as backup:
         assert backup.execute("PRAGMA quick_check").fetchone() == ("ok",)

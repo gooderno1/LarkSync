@@ -17,10 +17,13 @@ from src.services.docx_references import ReferencePlan
 from src.services.transfer_guard import CreationGuard, keep_version, source_for, signature
 from src.services.file_uploader import FileUploader
 from src.services.import_task_service import ImportTaskService
+from src.services.markdown_identity import direction_allowed
 from src.services.sync_link_service import SyncLinkItem, SyncLinkService
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import source_task
+from src.services.sync_scope import exceeds_upload_limit, in_scope, upload_limit_mib
+from src.services.sync_scope_preview import iter_local_targets
 from src.services.review_flow import already_reviewed, count_review, review_binding
 from src.services.transcoder import DocxTranscoder
 
@@ -42,6 +45,40 @@ SyncMarkdownMirrorCopyFn = Callable[..., Awaitable[None]]
 HasLocalImageRevisionFn = Callable[[str | None], bool]
 HasMarkdownTableRenderRevisionFn = Callable[[str | None], bool]
 RecordEventFn = Callable[[SyncTaskStatus, SyncFileEvent, SyncTaskItem | None], None]
+
+
+class RestrictedReferenceError(RuntimeError):
+    """An explicit caller must not mistake a policy rejection for a published document."""
+
+
+def restricted_references(task: SyncTaskItem, path: Path, markdown: str) -> list[Path]:
+    """Inspect task-local dependencies once per target, preserving the source verbatim."""
+    root = Path(task.local_path)
+    ignored = [root / part for part in task.ignored_subpaths if part]
+    blocked = []
+    for target in dict.fromkeys(iter_local_targets(path, markdown)):
+        if not target.is_relative_to(root):
+            # A native note can contain links to other workspaces. Never open
+            # those files. Online conversion performs its own ownership checks.
+            continue
+        if target.is_dir():
+            continue
+        if (not in_scope(task, target) or any(target.is_relative_to(folder) for folder in ignored)
+                or exceeds_upload_limit(task, target)):
+            blocked.append(target)
+    return blocked
+
+
+def _blocked_dependencies(task: SyncTaskItem, path: Path, source: Path) -> list[Path]:
+    # The snapshot is also sent as-is for native Markdown, including non-UTF8
+    # content. Decoding for dependency inspection must never rewrite its bytes.
+    with source.open("rb") as stream:
+        prefix = stream.read(2)
+    encoding = "utf-16" if prefix in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    text = source.read_text(encoding=encoding, errors="replace")
+    if "[" not in text and "<" not in text:
+        return []
+    return restricted_references(task, path, text)
 
 
 class SyncMarkdownUploadService:
@@ -126,7 +163,22 @@ class SyncMarkdownUploadService:
             return
         if already_reviewed(path, link.cloud_token if link else None):
             return
+        # Do this before legacy review, native upload, document creation or
+        # mirror writes. An attachment excluded by policy is never implicit.
+        original = source_task(task)
+        blocked = await asyncio.to_thread(_blocked_dependencies, original, path, source_for(path))
+        if blocked:
+            raise RestrictedReferenceError(
+                f"有 {len(blocked)} 个引用目标不在同步范围、已忽略或超过上传上限 "
+                f"{upload_limit_mib(original)} MiB，已保留原文档。请在同步范围预览中核对引用"
+            )
         if link and link.review_pending:
+            if not direction_allowed(task, link, "upload"):
+                status.skipped_files += 1
+                self._record_event(status, SyncFileEvent(
+                    path=str(path), status="skipped", message="历史原始路径受同步规则保护，已跳过核对",
+                ), original)
+                return
             event = await review_binding(
                 source_task(task), link, self._link_service, drive_service, docx_service,
                 self._review_projector,
@@ -137,7 +189,6 @@ class SyncMarkdownUploadService:
         if link and link.cloud_type not in {"doc","docx","file"}:
             raise RuntimeError("已绑定的云端类型与 Markdown 不兼容")
         if link:
-            from src.services.markdown_identity import direction_allowed
             if not direction_allowed(task,link,"upload"):
                 raise RuntimeError("原始名称或当前路径不允许上传")
         # A filename extension never authorizes creation of an online document.

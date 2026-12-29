@@ -153,6 +153,18 @@ describe("TasksPage smoke", () => {
     expect(footer).toBeGreaterThan(tableEnd);
   });
 
+  it("directs damaged tasks to edit their scope before enabling or syncing", () => {
+    taskMockState.tasks = [{
+      id: "broken", local_path: "D:/Data", cloud_folder_token: "test",
+      sync_mode: "bidirectional", enabled: false, created_at: 1, updated_at: 2,
+      sync_scope_error: "同步范围失效",
+    }];
+    const html = renderToStaticMarkup(<TasksPage showcase={false} />);
+    expect(html).toContain("范围待修复");
+    expect(html).toMatch(/aria-label="启用任务"[^>]*disabled/);
+    expect(html).toMatch(/aria-label="立即同步"[^>]*disabled/);
+  });
+
   it("uses truthful empty recent-run copy and avoids duplicate paused health labels", () => {
     taskMockState.tasks = [
       {

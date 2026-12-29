@@ -31,6 +31,7 @@ import {
   updateModeLabels,
 } from "../lib/constants";
 import { formatTimestamp } from "../lib/formatters";
+import { DEFAULT_UPLOAD_MIB, scopeSummary } from "../lib/syncScope";
 import { shortPath } from "../lib/logCenter";
 import { describeSyncRuntime, isTaskExecuting } from "../lib/syncRuntime";
 import { useRuntimeClock } from "../hooks/useRuntimeClock";
@@ -460,7 +461,7 @@ export function TaskDetailPage({ taskId, onBack, showcase }: TaskDetailPageProps
               </div>
               <div className="flex shrink-0 items-center gap-3">
                 <span className="text-xs font-medium text-[#334762]">启用</span>
-                <Switch label="切换任务启用状态" checked={task.enabled} onCheckedChange={handleToggleTask} />
+                <Switch label="切换任务启用状态" checked={task.enabled} disabled={Boolean(task.sync_scope_error) && !task.enabled} onCheckedChange={handleToggleTask} />
                 <button className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#bfd3ee] px-3.5 text-xs font-semibold text-[#3370ff] hover:bg-[#eef5ff]" onClick={() => setSettingsOpen(true)} type="button"><IconSettings className="h-4 w-4" />编辑策略</button>
               </div>
             </div>
@@ -531,8 +532,8 @@ export function TaskDetailPage({ taskId, onBack, showcase }: TaskDetailPageProps
               {!showcaseMode && accountId && <button type="button" className="text-xs font-semibold text-[#3370ff] hover:underline" onClick={() => setFilesOpen(true)}>文件与版本 ›</button>}
             </div>
             <div className="mt-2.5 grid grid-cols-2 gap-2">
-              <button className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-[#bfd3ee] text-xs font-semibold text-[#3370ff] hover:bg-[#eef5ff]" disabled={health.isRunning} onClick={handleRunTask} type="button"><IconPlay className="h-3.5 w-3.5" />立即同步</button>
-              <button className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-[#bfd3ee] text-xs font-semibold text-[#3370ff] hover:bg-[#eef5ff]" onClick={handleToggleTask} type="button"><IconPause className="h-3.5 w-3.5" />{task.enabled ? "暂停任务" : "启用任务"}</button>
+              <button className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-[#bfd3ee] text-xs font-semibold text-[#3370ff] hover:bg-[#eef5ff] disabled:opacity-50" disabled={health.isRunning || Boolean(task.sync_scope_error)} onClick={handleRunTask} type="button"><IconPlay className="h-3.5 w-3.5" />立即同步</button>
+              <button className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-[#bfd3ee] text-xs font-semibold text-[#3370ff] hover:bg-[#eef5ff] disabled:opacity-50" disabled={Boolean(task.sync_scope_error) && !task.enabled} onClick={handleToggleTask} type="button"><IconPause className="h-3.5 w-3.5" />{task.enabled ? "暂停任务" : "启用任务"}</button>
               <button className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-[#bfd3ee] text-xs font-semibold text-[#3370ff] hover:bg-[#eef5ff]" onClick={() => void handleOpenLocalFolder()} type="button"><IconFolder className="h-3.5 w-3.5" />打开目录</button>
               <button className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-[#bfd3ee] text-xs font-semibold text-[#3370ff] hover:bg-[#eef5ff]" onClick={() => setSettingsOpen(true)} type="button"><IconSettings className="h-3.5 w-3.5" />编辑策略</button>
             </div>
@@ -540,9 +541,12 @@ export function TaskDetailPage({ taskId, onBack, showcase }: TaskDetailPageProps
 
           <section data-task-detail-inspector-card="strategy" className="shrink-0 rounded-lg border border-[#d7e4f5] bg-white p-3 shadow-[0_8px_24px_rgba(51,112,255,0.04)]">
             <h2 className="text-[15px] font-semibold text-[#102033]">策略摘要</h2>
+            {task.sync_scope_error && <p role="alert" className="mt-2 text-xs text-[#be123c]">{task.sync_scope_error}。请打开编辑策略，重新确认同步范围。</p>}
             <dl className="mt-2 space-y-1 text-xs">
               {[
                 ["同步模式", modeLabels[task.sync_mode] || task.sync_mode],
+                ["同步范围", task.sync_scope_error ? "待修复" : task.sync_scope ? scopeSummary(task.sync_scope) : "全部内容"],
+                ["上传上限", `${task.sync_scope?.max_upload_mib ?? task.default_max_upload_mib ?? DEFAULT_UPLOAD_MIB} MiB`],
                 ["独立规则", `${task.path_sync_rules?.length || 0} 项`],
                 ["更新策略", updateModeLabels[task.update_mode || "auto"]],
                 ["冲突处理", "云端优先（保留副本）"],

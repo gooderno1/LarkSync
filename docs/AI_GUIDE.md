@@ -1,6 +1,6 @@
 # 通过 Codex / WorkBuddy 使用 LarkSync
 
-适用版本：v1.0.0 及后续版本。正式安装包包含 AI 任务管理接口和原生 CLI，通用技能包随版本一同发布。当前版本：v1.3.2。更新时间：2026-12-29。
+适用版本：v1.0.0 及后续版本。正式安装包包含 AI 任务管理接口和原生 CLI，通用技能包随版本一同发布。当前版本：v1.4.0。更新时间：2026-12-29。
 
 ## 从一个 Git 链接开始
 
@@ -16,9 +16,15 @@ AI 需要能访问仓库、执行本地命令，且应用在同一台机器运�
 
 涉及旧版取舍、恢复原文件、发布协作稿或切换关联时，请在桌面端「文件与版本」核对后另行确认。详见 [使用教程](USAGE.md#文件与版本)。
 
+### 只同步正式资料
+
+v1.4.0 起，先用 `LarkSyncCLI --account-id <账号> task-scope-preview --spec-file preview.json` 读取本地统计。编辑任务时同时提供任务 ID 和当前本地根目录。只选部分项目时务必设置限定子目录，清单内路径仍相对整个任务。参见[预览请求示例](../integrations/skills/larksync/references/commands.md)和[范围说明](USAGE.md#同步范围与上传上限)。
+
+先核对原有忽略项、引用风险和超限文件。更新时提供完整的 `sync_scope`，保留原有方向、启停及删除策略。默认单文件上限为 256 MiB，单个例外不必提高整项任务的上限。获得配置授权后才保存。清理历史对象及恢复同步需要分别确认。
+
 ## 1. 安装应用
 
-- [V1.3.2 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.3.2)：Windows 选择 EXE；macOS 根据 Apple Silicon（arm64）/ Intel（x86_64）选择 DMG；技能使用 `LarkSync-Agent-Skill-1.3.2.zip`。
+- [V1.4.0 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.4.0)：Windows 选择 EXE；macOS 根据 Apple Silicon（arm64）/ Intel（x86_64）选择 DMG；技能使用 `LarkSync-Agent-Skill-1.4.0.zip`。
 - 读取具体 Release 的说明与 SHA256，不能只根据文件名假设兼容性。使用本指南命令需要 v1.0.0 或更新版本；从 v0.10.x 升级的用户先安装新版应用，再配置技能。
 - 启动应用后，默认 API 地址为 `http://localhost:18765`。CLI 不会自动启动另一个后端。
 - 只有源码开发才需要 Python / Node.js 依赖，步骤见 [使用教程](USAGE.md)。安装版附带 `LarkSyncCLI`，无需另装 Python。

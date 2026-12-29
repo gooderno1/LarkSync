@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal, Callable
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from src.core.sync_path_policy import in_protected_history
+from src.services.sync_scope import exceeds_upload_limit, in_scope, scope_protects_deletion
 
 if TYPE_CHECKING:
     from src.services.sync_task_service import SyncTaskItem
@@ -34,8 +35,17 @@ def source_task(task: SyncTaskItem) -> SyncTaskItem:
     return _resource_task.get() or task
 
 
-def allows_resource_upload(path: Path, task: SyncTaskItem | None = None) -> bool:
-    return _allows_resource(path, "upload", task)
+def current_resource_task() -> SyncTaskItem | None:
+    return _resource_task.get()
+
+
+def allows_resource_upload(
+    path: Path, task: SyncTaskItem | None = None, *, size: int | None = None,
+) -> bool:
+    current = _resource_task.get() or task
+    if size is not None and current is not None and exceeds_upload_limit(current, path, size=size):
+        return False
+    return _allows_resource(path, "upload", current)
 
 
 @contextmanager
@@ -117,11 +127,15 @@ def normalize_path_rules(root: str, rules: list[PathSyncRule | dict]) -> list[Pa
 
 
 def _relative_key(task: SyncTaskItem, path: Path) -> str | None:
-    base = Path(task.local_path).expanduser().resolve(strict=False)
-    target = path.expanduser().resolve(strict=False)
+    base = Path(os.path.abspath(Path(task.local_path).expanduser()))
+    target = Path(os.path.abspath(path.expanduser()))
     try:
-        return _key(target.relative_to(base).as_posix())
-    except ValueError:
+        logical = target.relative_to(base)
+        resolved = target.resolve(strict=False).relative_to(base.resolve(strict=False))
+        if resolved != logical:
+            return None
+        return _key(resolved.as_posix())
+    except (ValueError, RuntimeError, OSError):
         return None
 
 
@@ -155,8 +169,12 @@ def _mode_for_key(task: SyncTaskItem, relative: str | None) -> str:
     return mode
 
 
-def path_supports_direction(task: SyncTaskItem, path: Path, direction: SyncDirection) -> bool:
-    if in_protected_history(path):
+def path_supports_direction(
+    task: SyncTaskItem, path: Path, direction: SyncDirection, *, check_size: bool = True,
+) -> bool:
+    if in_protected_history(path) or not in_scope(task, path):
+        return False
+    if direction == "upload" and check_size and exceeds_upload_limit(task, path):
         return False
     relative = _relative_key(task, path)
     if direction == "upload" and path.suffix.casefold() == ".md" and task.sync_mode != "download_only":
@@ -177,7 +195,12 @@ def task_for_path(task: SyncTaskItem, path: Path) -> SyncTaskItem:
 
 def can_delete_path(
     task: SyncTaskItem, path: Path, direction: SyncDirection, *, is_directory: bool = False,
+    local_size: int | None = None,
 ) -> bool:
+    if scope_protects_deletion(task, path) or exceeds_upload_limit(task, path):
+        return False
+    if local_size is not None and exceeds_upload_limit(task, path, size=local_size):
+        return False
     if not path_supports_direction(task, path, direction):
         return False
     relative = _relative_key(task, path)

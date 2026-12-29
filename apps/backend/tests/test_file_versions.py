@@ -113,6 +113,17 @@ async def selected(desk, version=V1, source="remote"):
     return await ws.resolve(row.path, row.binding), VersionChoice(source=source, version=version)
 
 
+async def test_restore_cannot_publish_oversized_snapshot(desk):
+    versions, ws, cloud, link, path = desk
+    ws.task.default_max_upload_mib = 1
+    cloud.data[V1] = b"x" * (2**20 + 1)
+    bound, choice = await selected(desk)
+    with pytest.raises(WorkspaceError, match="上限"):
+        await versions.restore(bound, choice, link.local_hash, sha(cloud.data[V1]))
+    assert not any(method == "POST" for method, *_ in cloud.requests)
+    assert path.read_bytes() == cloud.data[V2]
+
+
 async def test_versions_original_identity_and_pages(desk):
     versions, ws, cloud, link, path = desk
     bound, choice = await selected(desk)

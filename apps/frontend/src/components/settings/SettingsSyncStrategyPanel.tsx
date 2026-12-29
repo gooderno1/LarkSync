@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { formatIntervalLabel } from "../../lib/formatters";
+import { MAX_UPLOAD_MIB } from "../../lib/syncScope";
 import { cn } from "../../lib/utils";
 import { IconArrowDown, IconArrowRightLeft, IconArrowUp } from "../Icons";
 
@@ -10,6 +11,8 @@ type SettingsSyncStrategyPanelProps = {
   downloadEnabled: boolean;
   uploadValue: string;
   setUploadValue: (value: string) => void;
+  uploadLimit?: string;
+  setUploadLimit?: (value: string) => void;
   uploadUnit: string;
   setUploadUnit: (value: string) => void;
   uploadTime: string;
@@ -37,6 +40,8 @@ export function SettingsSyncStrategyPanel({
   downloadEnabled,
   uploadValue,
   setUploadValue,
+  uploadLimit,
+  setUploadLimit,
   uploadUnit,
   setUploadUnit,
   uploadTime,
@@ -110,6 +115,18 @@ export function SettingsSyncStrategyPanel({
           ))}
       </div>
 
+      {setUploadLimit && (
+        <div className="mt-3 border-t border-[#e4edf8] pt-3 text-xs text-[#52677f]">
+          <label className="flex flex-wrap items-center gap-2">
+            <span className="font-medium text-[#334762]">默认单文件上传上限</span>
+            <input className={`${fieldClass} w-28`} aria-label="默认单文件上传上限"
+              type="number" min={1} max={MAX_UPLOAD_MIB} step={1} value={uploadLimit}
+              onChange={(event) => setUploadLimit(event.target.value)} />
+            MiB
+          </label>
+          <p className="mt-1 leading-5">影响所有继承此上限的任务。超限文件跳过上传，下载不受影响。调高后，已跳过的文件可能在下次同步时上传。</p>
+        </div>
+      )}
       {showSchedule ? <div className="mt-3 grid grid-cols-2 gap-3 border-t border-[#e4edf8] pt-3">
         <div className="rounded-lg border border-[#d7e4f5] bg-[#f8fbff] p-3">
           <div className="flex items-center gap-3">

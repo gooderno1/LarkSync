@@ -337,7 +337,21 @@ def do_get_config(base_url: str) -> dict[str, Any]:
     return {"action": "config-get", "config": data}
 
 
+def _require_field(base_url: str, schema: str, field: str) -> None:
+    """Older API versions silently discard unknown fields. Check before writing."""
+    doc = _must_ok(
+        _request_json(base_url=base_url, method="GET", path="/openapi.json"), "检查同步范围支持",
+    )
+    for key in ("components", "schemas", schema, "properties"):
+        doc = doc.get(key) if isinstance(doc, dict) else None
+    if not isinstance(doc, dict) or field not in doc:
+        raise CliError("INCOMPATIBLE_BACKEND", f"无法确认应用支持 {field}，未提交任何修改。",
+                       next_step="请升级至配套的 LarkSync v1.4.0 或更新版本。")
+
+
 def do_set_config(base_url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if "default_max_upload_mib" in payload:
+        _require_field(base_url, "ConfigUpdateRequest", "default_max_upload_mib")
     data = _must_ok(
         _request_json(base_url=base_url, method="PUT", path="/config", payload=payload),
         "更新配置",
@@ -1653,6 +1667,7 @@ TASK_FIELDS = {
     "name", "local_path", "cloud_folder_token", "cloud_folder_name", "base_path",
     "sync_mode", "update_mode", "md_sync_mode", "enabled", "is_test",
     "delete_policy", "delete_grace_minutes", "ignored_subpaths", "path_sync_rules",
+    "sync_scope",
 }
 
 
@@ -1682,6 +1697,60 @@ def _relative_rule_path(value: Any) -> str:
     return "/".join(parts)
 
 
+def _upload_limit(value: Any) -> int:
+    if type(value) is not int or not 1 <= value <= 1048576:
+        raise ValueError("上传上限必须为 1 至 1048576 之间的整数，单位 MiB。")
+    return value
+
+
+def _scope_path(value: Any) -> str:
+    if not isinstance(value, str) or len(value) > 32767:
+        raise ValueError("同步范围路径必须是长度不超过 32767 的字符串。")
+    path = value.replace("\\", "/")
+    if (any(c in path for c in '*?:"<>|') or any(ord(c) < 32 for c in path)
+            or any(not part or part != part.strip() or part.endswith(".") for part in path.split("/"))):
+        raise ValueError("同步范围必须使用任务内相对路径，不可含通配符、空段或目录跳转。")
+    return path
+
+
+def _normalize_scope(value: Any) -> dict[str, Any]:
+    fields = {"mode", "root", "included", "max_upload_mib", "size_exempt"}
+    if not isinstance(value, dict) or set(value) - fields:
+        raise ValueError("sync_scope 必须为符合规范的 JSON 对象，传 {} 恢复默认范围。")
+    scope = dict(value)
+    if scope.get("mode", "all") not in ("all", "selected"):
+        raise ValueError("sync_scope.mode 必须为 all 或 selected。")
+    if scope.get("mode", "all") == "all" and (scope.get("root") or scope.get("included")):
+        raise ValueError("指定限定目录或同步项时，请明确设置 sync_scope.mode 为 selected。")
+    if scope.get("root", "") != "":
+        scope["root"] = _scope_path(scope["root"])
+    if scope.get("max_upload_mib") is not None:
+        _upload_limit(scope["max_upload_mib"])
+    root = os.path.normcase(scope.get("root", "")).replace("\\", "/")
+    for key in ("included", "size_exempt"):
+        if key not in scope:
+            continue
+        entries = scope[key]
+        if not isinstance(entries, list) or len(entries) > 2048:
+            raise ValueError(f"sync_scope.{key} 必须是最多 2048 项的数组。")
+        normalized = []
+        seen = set()
+        for item in entries:
+            if (not isinstance(item, dict) or set(item) != {"path", "kind"}
+                    or item["kind"] not in ("file", "folder")):
+                raise ValueError(f"{key} 条目需要 path 和 kind，kind 为 file 或 folder。")
+            path = _scope_path(item["path"])
+            normalized_key = os.path.normcase(path).replace("\\", "/")
+            if normalized_key in seen:
+                raise ValueError(f"{key} 中有重复路径。")
+            if key == "included" and root and not normalized_key.startswith(root + "/"):
+                raise ValueError("选中的对象必须位于限定目录内。")
+            seen.add(normalized_key)
+            normalized.append({**item, "path": path})
+        scope[key] = normalized
+    return scope
+
+
 def normalize_task_spec(value: dict[str, Any], *, update: bool = False) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("任务配置必须为 JSON 对象。")
@@ -1689,6 +1758,8 @@ def normalize_task_spec(value: dict[str, Any], *, update: bool = False) -> dict[
     if unknown:
         raise ValueError(f"未知任务字段: {', '.join(sorted(unknown))}")
     payload = dict(value)
+    if "sync_scope" in payload:
+        payload["sync_scope"] = _normalize_scope(payload["sync_scope"])
     for key in ("enabled", "is_test"):
         if key in payload and type(payload[key]) is not bool:
             raise ValueError(f"{key} 必须为 JSON boolean。")
@@ -1755,6 +1826,22 @@ def _task_spec_from_args(args: argparse.Namespace) -> dict[str, Any]:
         raw = sys.stdin.read() if args.spec_file == "-" else Path(args.spec_file).read_text(encoding="utf-8-sig")
         return json.loads(raw)
     return fields
+
+
+def _scope_preview_payload(value: dict[str, Any]) -> dict[str, Any]:
+    fields = {"task_id", "local_path", "sync_scope", "ignored_subpaths", "path_sync_rules",
+              "sync_mode", "md_sync_mode", "default_max_upload_mib"}
+    if (not isinstance(value, dict) or set(value) - fields
+            or "local_path" not in value or "sync_scope" not in value):
+        raise ValueError("范围预览需要 local_path 和 sync_scope，仅支持与范围、方向和大小相关的字段。")
+    payload = normalize_task_spec({k: v for k, v in value.items() if k in TASK_FIELDS}, update=True)
+    if "task_id" in value:
+        if not isinstance(value["task_id"], str) or not value["task_id"].strip():
+            raise ValueError("task_id 必须为非空字符串。")
+        payload["task_id"] = value["task_id"]
+    if "default_max_upload_mib" in value:
+        payload["default_max_upload_mib"] = _upload_limit(value["default_max_upload_mib"])
+    return payload
 
 
 def do_task_plan(value: dict[str, Any], *, update: bool = False) -> dict[str, Any]:
@@ -1830,6 +1917,8 @@ def _add_agent_parsers(sub: Any) -> None:
     drive.add_argument("--folder-token", help="目录 token 或飞书/Lark 文件夹链接；省略为根目录")
     drive.add_argument("--page-token")
     drive.add_argument("--page-size", type=int, default=100)
+    preview = sub.add_parser("task-scope-preview", help="在本机只读预览同步范围和大小限制")
+    preview.add_argument("--spec-file", required=True, help="含 local_path 与 sync_scope 的 UTF-8 JSON，- 表示 stdin")
     for command in ("task-get", "task-pause", "task-resume", "task-wait",
                     "task-diagnostics", "task-entries"):
         task = sub.add_parser(command, help="读取、维护或诊断指定任务")
@@ -1863,6 +1952,8 @@ def _dispatch_agent(args: argparse.Namespace, base_url: str) -> Any:
         commands = next(a.choices for a in parser._actions if isinstance(a, argparse._SubParsersAction))
         return {"contract_version": "1.0", "minimum_app_version": "1.0.0",
                 "commands": sorted(commands), "task_fields": sorted(TASK_FIELDS),
+                "sync_scope": {"minimum_app_version": "1.4.0", "default_max_upload_mib": 256,
+                               "max_entries_per_list": 2048, "update": "replace"},
                 "schedule_scope": "global", "account_selection": "--account-id; one account auto-selects",
                 "defaults": {"sync_mode": "download_only", "delete_policy": "off"},
                 "task_spec_input": "--spec-file path.json (or - for stdin)",
@@ -1901,6 +1992,17 @@ def _dispatch_agent(args: argparse.Namespace, base_url: str) -> Any:
         return {"action": command, "page": api("GET", "/drive/files", query={
             "folder_token": token, "page_token": getattr(args, "page_token", None), "page_size": page_size}),
                 "permissions_verified": ["drive_read"], "docx_write_verified": False}
+    if command == "task-scope-preview":
+        payload = _scope_preview_payload(_task_spec_from_args(args))
+        # A directory walk with Markdown reference checks can exceed the normal 15s RPC timeout.
+        result = _must_ok(_request_json(
+            base_url=base_url, method="POST", path="/sync/tasks/scope-preview",
+            payload=payload, timeout=180.0,
+        ), command)
+        data = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(data, dict) or type(data.get("eligible_count")) is not int:
+            raise CliError("INVALID_RESPONSE", "未收到有效的范围预览，无法核对文件数量。")
+        return result
     if command in ("task-create", "task-update", "task-plan"):
         update = command == "task-update"
         plan = do_task_plan(_task_spec_from_args(args), update=update)
@@ -1908,6 +2010,9 @@ def _dispatch_agent(args: argparse.Namespace, base_url: str) -> Any:
             return plan
         if not plan["ready"]:
             raise ValueError(f"缺少必需参数: {', '.join(plan['missing_inputs'])}")
+        if "sync_scope" in plan["payload"]:
+            _require_field(base_url, "SyncTaskUpdateRequest" if update else "SyncTaskCreateRequest",
+                           "sync_scope")
         path = f"/sync/tasks/{quote(args.task_id, safe='')}" if update else "/sync/tasks"
         task = api("PATCH" if update else "POST", path, plan["payload"])
         return {"action": command, "task": task, "sync_complete": False,
@@ -1991,6 +2096,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cfg.add_argument("--upload-value", type=float)
     cfg.add_argument("--upload-unit", choices=UNIT_CHOICES)
     cfg.add_argument("--upload-time")
+    cfg.add_argument("--default-max-upload-mib", type=int, help="全局单文件上传上限，单位 MiB，1 至 1048576")
     cfg.add_argument("--auto-update-enabled", choices=("true", "false"))
     cfg.add_argument("--update-check-interval-hours", type=int)
     cfg.add_argument("--allow-dev-to-stable", choices=("true", "false"))
@@ -2139,6 +2245,8 @@ def _bool_arg(value: str | None) -> bool | None:
 
 def _build_config_payload(args: argparse.Namespace) -> dict[str, Any]:
     payload: dict[str, Any] = {}
+    if args.default_max_upload_mib is not None:
+        payload["default_max_upload_mib"] = _upload_limit(args.default_max_upload_mib)
     if args.download_value is not None:
         payload["download_interval_value"] = float(args.download_value)
     if args.download_unit is not None:

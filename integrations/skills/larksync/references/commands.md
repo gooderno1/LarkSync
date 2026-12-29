@@ -60,6 +60,7 @@ macOS 路径示例 `/Users/alice/Knowledge/Feishu`。请替换示例路径和 to
 | enabled / is_test | JSON true / false |
 | ignored_subpaths | 相对路径数组，[] 清空；不是通配符 |
 | path_sync_rules | 最多 500 条；path、kind（file / folder）、sync_mode；[] 清空 |
+| sync_scope | 决定同步范围和单文件上传上限。更新时完整替换，省略时保持，传 `{}` 恢复默认 |
 
 ```text
 CLI task-plan --spec-file task.json
@@ -79,6 +80,42 @@ CLI --account-id ACCOUNT task-delete --task-id TASK
 修改 JSON 仅含要改字段，例如 `{"name":"新名称","ignored_subpaths":[]}`。
 `--spec-file -` 从 stdin 读 JSON；不要与字段 flags 混用。
 预览中的 `may_start_sync` 是可能性；修改省略的方向、删除策略保持现状。服务器仍负责路径冲突、运行模式、规则与账号权限校验。
+
+## 范围与单文件上传上限
+
+使用配套的 v1.4.0 或更新版本。先运行 `CLI capabilities` 查看 `sync_scope` 能力。写入限制前 CLI 会检查本机服务的 OpenAPI。返回 `INCOMPATIBLE_BACKEND` 时未提交修改，不要去掉限制重试。
+
+1. 用 `CLI --account-id ACCOUNT task-get --task-id TASK` 读取任务、当前 `sync_scope` 和 `default_max_upload_mib`。确认最终交付文件的实际路径。同步范围不会按时间、版本号或文件名自动猜测定稿。
+2. 将拟用范围写入 `preview.json`，执行 `CLI --account-id ACCOUNT task-scope-preview --spec-file preview.json`。该命令请求本机服务读取本地文件、引用和映射，不运行同步，不改设置，不调用飞书。已有任务的 `local_path` 应与当前任务一致。新任务省略 `task_id`，建议传入拟用的 `sync_mode`、`md_sync_mode`、`ignored_subpaths` 及 `path_sync_rules`，使预览和最终设置一致。
+
+```json
+{
+  "task_id": "TASK",
+  "local_path": "D:/Knowledge/Feishu",
+  "sync_scope": {
+    "mode": "selected",
+    "root": "专项",
+    "included": [{"path": "专项/正式交付", "kind": "folder"}],
+    "max_upload_mib": 100,
+    "size_exempt": [{"path": "专项/正式交付/大图.pdf", "kind": "file"}]
+  }
+}
+```
+
+3. 检查 `result.data` 中可上传的 `eligible_count`、`eligible_bytes`，超限的 `oversized_count`、`oversized_bytes`，以及 `leaving_count`、`unavailable_reference_count` 和 `unreadable_count`。最后三项分别提示已有绑定离开范围、引用不可用和无法读取。预览依据本机现状，字节数无法直接换算为飞书占用或可释放容量。
+4. 仅将 `preview.json` 中的 `sync_scope` 键和完整对象放进 `patch.json`。用 `CLI --account-id ACCOUNT task-update --task-id TASK --spec-file patch.json --dry-run` 离线检查参数。获得用户授权后去掉 `--dry-run` 提交，并回读任务。不要在补丁中加入 `task_id`、`default_max_upload_mib` 或 `sync_scope_error`。
+
+| 字段 | 规则 |
+| --- | --- |
+| `mode` | 默认 `all`。使用 `selected` 时只同步限定目录内选中的对象，目录外沿用原规则 |
+| `root` | 相对任务根目录。默认空字符串，此时限定整个任务 |
+| `included` | 每项以 `file` 指定文件，或以 `folder` 递归纳入子树。使用任务相对路径，需包含 `root` 前缀。选中模式下空数组排除限定目录全部内容 |
+| `max_upload_mib` | 单文件严格大于上限时跳过上传。等于上限仍可上传。整数范围 1 至 1048576，省略或 `null` 继承全局值，初始默认 256 MiB |
+| `size_exempt` | 文件或文件夹只豁免大小检查，仍受范围、忽略项和同步方向约束。与 `included` 分别最多 2048 条，各自不可重复 |
+
+上例仅纳入“专项/正式交付”子树，“专项”外继续按原范围同步。100 MiB 上限作用于整个任务，“大图.pdf”保留大小例外。任务改为全局继承时应在完整对象中写入 `"max_upload_mib": null`。预览可在顶层传入 `default_max_upload_mib` 尝试全局值，预览不会保存。获得全局调整授权后才执行 `CLI config-set --default-max-upload-mib 100`，再用 `CLI config-get` 核验。
+
+修改任务时省略 `enabled` 可保持原有启停状态。启用任务保存后可能立即运行。账号已暂停时保存不会自动运行。若 `sync_scope_error` 有值，任务已停用，先重设完整范围，核实后再按授权单独启用。设置范围或上限不会删除存量文件、附件或版本，也不会自动释放云端空间。
 
 ## 返回和边界
 

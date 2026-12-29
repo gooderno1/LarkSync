@@ -2,6 +2,7 @@ import type { MdSyncMode, PathSyncRule, SyncTask } from "../types";
 import { rulesEqual } from "./pathSyncRules";
 import { syncModeSupportsUpload } from "./constants";
 import { parseDeleteGraceMinutes } from "./taskManagement";
+import { buildScope, createScopeDraft, scopesEqual, type ScopeDraft } from "./syncScope";
 
 export type TaskSettingsDraft = {
   syncMode: string;
@@ -10,6 +11,7 @@ export type TaskSettingsDraft = {
   deletePolicy: "off" | "safe" | "strict";
   deleteGraceMinutes: string;
   pathSyncRules: PathSyncRule[];
+  scope: ScopeDraft;
 };
 
 export type TaskSettingsRisk = {
@@ -26,6 +28,7 @@ export function createTaskSettingsDraft(task: SyncTask): TaskSettingsDraft {
     deletePolicy: (task.delete_policy || "safe") as TaskSettingsDraft["deletePolicy"],
     deleteGraceMinutes: String(task.delete_grace_minutes ?? 30),
     pathSyncRules: (task.path_sync_rules || []).map((rule) => ({ ...rule })),
+    scope: createScopeDraft(task.sync_scope),
   };
 }
 
@@ -46,6 +49,7 @@ export function countTaskSettingsDraftChanges(
   draft: TaskSettingsDraft,
 ): number {
   let changes = 0;
+  if (!scopesEqual(draft.scope, baseline.scope)) changes += 1;
   if (!rulesEqual(draft.pathSyncRules, baseline.pathSyncRules)) changes += 1;
   if (draft.syncMode !== baseline.syncMode) changes += 1;
   if (draft.updateMode !== baseline.updateMode) changes += 1;
@@ -67,6 +71,9 @@ export function buildTaskSettingsPatch(
   draft: TaskSettingsDraft,
 ): Record<string, unknown> {
   const patch: Record<string, unknown> = {};
+  if (!scopesEqual(draft.scope, createScopeDraft(task.sync_scope)) || task.sync_scope_error) {
+    patch.sync_scope = buildScope(draft.scope);
+  }
   if (!rulesEqual(draft.pathSyncRules, task.path_sync_rules || [])) patch.path_sync_rules = draft.pathSyncRules;
   if (draft.syncMode !== task.sync_mode) patch.sync_mode = draft.syncMode;
   if (draft.updateMode !== (task.update_mode || "auto")) patch.update_mode = draft.updateMode;

@@ -30,6 +30,9 @@ LarkSync 桌面应用负责授权、常驻同步和凭据存储。此技能通�
 ## 日常维护
 
 - 查看：`task-list`、`task-get`、`task-status`、`task-entries`。
+- 只同步指定内容时，先用 `task-get` 读取现有配置，再用 `task-scope-preview --spec-file PATH` 在本机核对纳入、超限、已有绑定和引用风险。详见[范围与单文件上传上限](references/commands.md#范围与单文件上传上限)。
+- `sync_scope` 按对象完整替换。保留原有例外和上限时，先合并现有值再提交。省略 `enabled` 可保留暂停状态。调整范围不会清理已存的云端附件或历史版本。
+- 仅对单个任务设限时使用 `sync_scope.max_upload_mib`。只有用户授权全局调整时才运行 `config-set --default-max-upload-mib N`。
 - 修改：把要改的字段写入 JSON，先 `task-update --task-id ID --spec-file PATH --dry-run`，再执行相同命令去掉 `--dry-run`。空数组可清空忽略项和方向规则。
 - 暂停 / 恢复：`task-pause` / `task-resume`。暂停停止当前任务并禁止调度；恢复可能立即执行。
 - 手动同步：`task-run --task-id ID --wait --timeout 60`。不要把请求被接受当作同步已完成。

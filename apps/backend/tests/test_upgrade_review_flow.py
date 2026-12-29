@@ -691,7 +691,7 @@ async def test_unchanged_review_on_both_sides_counts_one_report(tmp_path, links)
 async def test_v16_upgrade_history_kept_idempotent(tmp_path):
     import sqlite3
 
-    from src.db.session import dispose_engines, get_session_maker, init_db
+    from src.db.session import CURRENT_SCHEMA_VERSION, dispose_engines, get_session_maker, init_db
     from src.services.sync_run_service import SyncRunService
 
     db = tmp_path / "legacy.db"
@@ -733,7 +733,7 @@ async def test_v16_upgrade_history_kept_idempotent(tmp_path):
         0,
         "synthetic",
     )
-    copies = list(tmp_path.glob("legacy.db.pre-v17-*.bak"))
+    copies = list(tmp_path.glob(f"legacy.db.pre-v{CURRENT_SCHEMA_VERSION}-*.bak"))
     assert len(copies) == 1
     with sqlite3.connect(copies[0]) as conn:
         assert conn.execute("PRAGMA quick_check").fetchone() == ("ok",)

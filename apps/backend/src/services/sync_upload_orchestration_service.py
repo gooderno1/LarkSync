@@ -16,6 +16,7 @@ from src.services.upload_limits import QUOTA, QuotaDelay
 from src.services.file_workspace import IdentityChanged
 from src.services.review_flow import already_reviewed
 from src.services.import_task_service import ImportTaskService
+from src.services.sync_markdown_upload_service import RestrictedReferenceError
 from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.sync_runtime import begin_phase, observe_item, advance_item, discover_items
 from src.services.sync_task_service import SyncTaskItem
@@ -204,6 +205,11 @@ class SyncUploadOrchestrationService:
             )
             if status.completed_files > before:
                 self._quota.pop(task.account_id, None)
+        except RestrictedReferenceError as exc:
+            status.skipped_files += 1
+            self._record_event(
+                status, SyncFileEvent(path=str(path), status="skipped", message=str(exc)), task,
+            )
         except IdentityChanged as exc:
             self._record_event(
                 status, SyncFileEvent(path=str(path), status="identity_review", message=str(exc)), task,

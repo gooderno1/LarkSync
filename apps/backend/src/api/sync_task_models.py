@@ -4,7 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
 
-from src.core.config import DeletePolicy, SyncMode
+from src.core.config import DEFAULT_MAX_UPLOAD_MIB, DeletePolicy, SyncMode, UploadLimitMiB
+from src.services.sync_scope import SyncScope
 from src.services.sync_runner import SyncFileEvent, SyncTaskStatus
 from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import PathSyncRule
@@ -13,6 +14,7 @@ from src.services.upload_limits import QUOTA, diagnostic_code
 
 
 class SyncTaskCreateRequest(BaseModel):
+    sync_scope: SyncScope = Field(default_factory=SyncScope)
     path_sync_rules: list[PathSyncRule] = Field(default_factory=list, max_length=500)
     name: str | None = Field(default=None, description="任务名称")
     local_path: str = Field(..., description="本地同步根目录")
@@ -37,6 +39,9 @@ class SyncTaskCreateRequest(BaseModel):
 
 
 class SyncTaskUpdateRequest(BaseModel):
+    sync_scope: SyncScope | None = Field(
+        default=None, description="完整替换同步范围，省略时保留，传 {} 恢复默认范围",
+    )
     path_sync_rules: list[PathSyncRule] | None = Field(default=None, max_length=500)
     name: str | None = None
     local_path: str | None = None
@@ -54,6 +59,9 @@ class SyncTaskUpdateRequest(BaseModel):
 
 
 class SyncTaskResponse(BaseModel):
+    sync_scope: SyncScope = Field(default_factory=SyncScope)
+    sync_scope_error: str | None = None
+    default_max_upload_mib: UploadLimitMiB = DEFAULT_MAX_UPLOAD_MIB
     path_sync_rules: list[PathSyncRule] = Field(default_factory=list)
     id: str
     account_id: str

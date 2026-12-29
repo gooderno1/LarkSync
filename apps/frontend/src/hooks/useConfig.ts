@@ -17,6 +17,7 @@ type ConfigData = {
   upload_interval_value?: number;
   upload_interval_unit?: string;
   upload_daily_time?: string;
+  default_max_upload_mib?: number;
   download_interval_value?: number;
   download_interval_unit?: string;
   download_daily_time?: string;
@@ -33,10 +34,11 @@ type ConfigData = {
   delete_grace_minutes?: number;
 };
 
-export function useConfig() {
+export function useConfig(enabled = true) {
   const qc = useQueryClient();
 
   const configQuery = useQuery<ConfigData>({
+    enabled,
     queryKey: ["config"],
     queryFn: () => apiFetch<ConfigData>("/config"),
     staleTime: 60_000,
@@ -100,8 +102,9 @@ export function useConfig() {
         body: JSON.stringify(body),
       });
     },
-    onSuccess: () => {
+    onSuccess: (_, body) => {
       qc.invalidateQueries({ queryKey: ["config"] });
+      if (body.default_max_upload_mib !== undefined) qc.invalidateQueries({ queryKey: ["tasks"] });
     },
   });
 

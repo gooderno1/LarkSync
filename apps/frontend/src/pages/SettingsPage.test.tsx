@@ -1,11 +1,16 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
 import { SettingsPage } from "./SettingsPage";
 
-vi.mock("../hooks/useConfig", () => ({
-  useConfig: () => ({
+const saveConfig = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+vi.mock("../lib/remainingPagesShowcase", () => ({ useRemainingPagesShowcase: () => false }));
+vi.mock("../hooks/useConfig", () => {
+  const settings = {
     config: {
+      default_max_upload_mib: 512,
       auth_authorize_url: "https://open.feishu.cn/open-apis/authen/v1/authorize",
       auth_token_url: "https://open.feishu.cn/open-apis/authen/v1/access_token",
       auth_client_id: "cli_123",
@@ -27,19 +32,21 @@ vi.mock("../hooks/useConfig", () => ({
       device_display_name: "开发机",
     },
     configLoading: false,
-    saveConfig: vi.fn().mockResolvedValue(undefined),
+    saveConfig,
     saving: false,
     saveError: null,
-  }),
-}));
+  };
+  return { useConfig: () => settings };
+});
 
-vi.mock("../hooks/useTasks", () => ({
-  useTasks: () => ({
+vi.mock("../hooks/useTasks", () => {
+  const state = {
     tasks: [],
     updateIgnoredSubpaths: vi.fn(),
     updatingIgnoredSubpaths: false,
-  }),
-}));
+  };
+  return { useTasks: () => state };
+});
 
 vi.mock("../hooks/useAuth", () => ({
   useAuth: () => ({
@@ -98,6 +105,20 @@ vi.mock("../components/ui/toast", () => ({
 }));
 
 describe("SettingsPage smoke", () => {
+  it("loads the global limit and prevents partial saves on invalid values", async () => {
+    vi.stubGlobal("localStorage", { getItem: () => null });
+    try {
+      const view = render(<SettingsPage />);
+      const limit = view.getByLabelText("默认单文件上传上限") as HTMLInputElement;
+      expect(limit.value).toBe("512");
+      fireEvent.change(limit, { target: { value: "0" } });
+      fireEvent.click(view.getByRole("button", { name: "保存设置" }));
+      expect(saveConfig).not.toHaveBeenCalled();
+      fireEvent.change(limit, { target: { value: "256" } });
+      fireEvent.click(view.getByRole("button", { name: "保存设置" }));
+      await waitFor(() => expect(saveConfig).toHaveBeenCalledWith(expect.objectContaining({ default_max_upload_mib: 256 })));
+    } finally { cleanup(); vi.unstubAllGlobals(); }
+  });
   it("renders the shared-row responsive settings workspace", () => {
     const html = renderToStaticMarkup(<SettingsPage />);
     const accountIndex = html.indexOf("账号管理");
@@ -115,6 +136,8 @@ describe("SettingsPage smoke", () => {
     expect(html).toContain('role="switch"');
     expect(html).toContain('aria-checked="true"');
     expect(html).toContain("默认同步策略");
+    expect(html).toContain("默认单文件上传上限");
+    expect(html).toContain("MiB");
     expect(html).toContain("忽略规则");
     expect(html).toContain("账号管理");
     expect(html).toContain("每个账号的凭据、任务、状态和通知相互隔离");

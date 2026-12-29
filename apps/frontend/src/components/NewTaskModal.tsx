@@ -13,6 +13,9 @@ import {
 import { useDriveTree } from "../hooks/useDriveTree";
 import { useAuth } from "../hooks/useAuth";
 import { useAccounts } from "../hooks/useAccounts";
+import { useConfig } from "../hooks/useConfig";
+import { useScopePreview } from "../hooks/useScopePreview";
+import { createScopeDraft, DEFAULT_UPLOAD_MIB, scopesEqual, scopeSummary, buildScope } from "../lib/syncScope";
 import { syncModeSupportsUpload } from "../lib/constants";
 import { useToast } from "./ui/toast";
 import type { MdSyncMode, CloudSelection } from "../types";
@@ -21,6 +24,7 @@ import { NewTaskLocalStep } from "./tasks/NewTaskLocalStep";
 import { NewTaskStrategyStep } from "./tasks/NewTaskStrategyStep";
 import { NewTaskWizardStepIndicator } from "./tasks/NewTaskWizardStepIndicator";
 import { NewTaskWizardSummary } from "./tasks/NewTaskWizardSummary";
+import { ScopePreviewResult, SyncScopeEditor } from "./tasks/SyncScopeEditor";
 
 type Props = {
   open: boolean;
@@ -31,6 +35,7 @@ type Props = {
 export function NewTaskModal({ open, onClose, onCreated }: Props) {
   const { connected } = useAuth();
   const { activeAccountId } = useAccounts();
+  const { config } = useConfig(open);
   const accountId = activeAccountId || "";
   const { tree, treeLoading, treeError, refreshTree } = useDriveTree(open && connected);
   const { toast } = useToast();
@@ -55,7 +60,14 @@ export function NewTaskModal({ open, onClose, onCreated }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const taskUploadEnabled = syncModeSupportsUpload(taskSyncMode);
-  const maxAccessibleStep = getWizardMaxAccessibleStep(taskLocalPath, taskCloudToken);
+  const [scope, setScope] = useState(() => createScopeDraft());
+  const previewRequired = !scopesEqual(scope, createScopeDraft());
+  const preview = useScopePreview(accountId, {
+    local_path: taskLocalPath.trim(), sync_mode: taskSyncMode,
+    md_sync_mode: taskUploadEnabled ? taskMdSyncMode : "download_only",
+  }, scope, JSON.stringify([taskCloudToken, taskBasePath, open, config.default_max_upload_mib]));
+  const scopeReady = !previewRequired || Boolean(preview.data);
+  const maxAccessibleStep = Math.min(getWizardMaxAccessibleStep(taskLocalPath, taskCloudToken), scopeReady ? 5 : 4);
 
   const pickLocalFolder = () => {
     setFolderPickLoading(true);
@@ -91,6 +103,7 @@ export function NewTaskModal({ open, onClose, onCreated }: Props) {
   };
 
   const handleCreate = async () => {
+    if (!scopeReady || creating) return;
     if (!taskLocalPath.trim() || !taskCloudToken.trim()) {
       setError("请完成本地路径与云端目录的选择。");
       return;
@@ -115,6 +128,7 @@ export function NewTaskModal({ open, onClose, onCreated }: Props) {
             taskDeletePolicy,
             taskDeleteGraceMinutes,
             taskEnabled,
+            taskScope: buildScope(scope),
           })
         ),
       });
@@ -144,6 +158,8 @@ export function NewTaskModal({ open, onClose, onCreated }: Props) {
     setTaskDeletePolicy("safe");
     setTaskDeleteGraceMinutes("30");
     setTaskEnabled(true);
+    setScope(createScopeDraft());
+    preview.reset();
     setError(null);
     onClose();
   };
@@ -175,7 +191,7 @@ export function NewTaskModal({ open, onClose, onCreated }: Props) {
     ["选择本地目录", "确定本地内容保存的位置，并可为任务命名。"],
     ["选择云端目录", "选择需要同步的飞书目录，也可使用共享链接。"],
     ["同步模式", "决定内容流向；首次使用默认选择更安全的仅下载。"],
-    ["删除与忽略", "明确删除是否联动，并确认任务创建后的状态。"],
+    ["范围、删除与忽略", "选择参与同步的内容，检查上传上限和删除规则。"],
     ["确认创建", "最后核对目录、策略和风险等级。"],
   ][step - 1];
 
@@ -242,8 +258,19 @@ export function NewTaskModal({ open, onClose, onCreated }: Props) {
                   />
                 ) : null}
                 {step === 3 ? <NewTaskStrategyStep view="mode" {...strategyProps} /> : null}
-                {step === 4 ? <NewTaskStrategyStep view="rules" {...strategyProps} /> : null}
-                {step === 5 ? <NewTaskStrategyStep view="confirm" {...strategyProps} /> : null}
+                {step === 4 && <>
+                  <SyncScopeEditor draft={scope} onChange={setScope} preview={preview} required={previewRequired}
+                    defaultLimit={config.default_max_upload_mib} />
+                  <div className="mt-2 border-t border-[#d7e4f5] pt-4"><NewTaskStrategyStep view="rules" {...strategyProps} /></div>
+                </>}
+                {step === 5 && <>
+                  <NewTaskStrategyStep view="confirm" {...strategyProps} />
+                  <p className="mt-3 break-all text-xs leading-5 text-[#334762]">
+                    同步范围为{scopeSummary(scope)} · 单文件上传上限 {scope.max_upload_mib ?? config.default_max_upload_mib ?? DEFAULT_UPLOAD_MIB} MiB · 大小例外 {scope.size_exempt.length} 项
+                  </p>
+                  {preview.data && <ScopePreviewResult data={preview.data} />}
+                  {!scopeReady && <p role="alert" className="mt-2 text-xs text-[#b45309]">请返回上一步重新预览范围。</p>}
+                </>}
               </section>
               <NewTaskWizardSummary
                 taskName={taskName}
@@ -266,13 +293,13 @@ export function NewTaskModal({ open, onClose, onCreated }: Props) {
                 <button
                   className="rounded-lg bg-[#3370ff] px-5 py-2 text-sm font-semibold text-white shadow-[0_10px_24px_rgba(51,112,255,0.2)] transition hover:bg-[#1d4ed8] disabled:cursor-not-allowed disabled:opacity-40"
                   onClick={() => setStep((current) => Math.min(5, current + 1))}
-                  disabled={step === 1 ? !taskLocalPath.trim() : step === 2 ? !taskCloudToken.trim() : false}
+                  disabled={step >= maxAccessibleStep}
                   type="button"
                 >
                   下一步
                 </button>
               ) : (
-                <button className="rounded-lg bg-[#3370ff] px-6 py-2 text-sm font-semibold text-white shadow-[0_10px_24px_rgba(51,112,255,0.2)] transition hover:bg-[#1d4ed8] disabled:opacity-40" onClick={handleCreate} disabled={creating || !taskLocalPath.trim() || !taskCloudToken.trim()} type="button">
+                <button className="rounded-lg bg-[#3370ff] px-6 py-2 text-sm font-semibold text-white shadow-[0_10px_24px_rgba(51,112,255,0.2)] transition hover:bg-[#1d4ed8] disabled:opacity-40" onClick={handleCreate} disabled={creating || !scopeReady || !taskLocalPath.trim() || !taskCloudToken.trim()} type="button">
                   {creating ? "创建中..." : "创建任务"}
                 </button>
               )}

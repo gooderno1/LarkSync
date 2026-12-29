@@ -35,7 +35,22 @@ describe("taskSettings", () => {
       deletePolicy: "safe",
       deleteGraceMinutes: "30",
       pathSyncRules: [],
+      scope: { mode: "all", root: "", included: [], max_upload_mib: null, size_exempt: [] },
     });
+  });
+
+  it("keeps scope edits separate from direction, delete behavior and enablement", () => {
+    const baseline = createTaskSettingsDraft(task);
+    const scope = {
+      mode: "selected" as const, root: "项目", included: [{ path: "项目/发布", kind: "folder" as const }],
+      max_upload_mib: "768", size_exempt: [{ path: "项目/发布/大图.psd", kind: "file" as const }],
+    };
+    expect(countTaskSettingsChanges(task, { ...baseline, scope })).toBe(1);
+    const saved = { ...scope, max_upload_mib: 768 };
+    expect(buildTaskSettingsPatch(task, { ...baseline, scope })).toEqual({ sync_scope: saved });
+    const current = { ...task, sync_scope: saved };
+    expect(buildTaskSettingsPatch(current, createTaskSettingsDraft(current))).toEqual({});
+    expect(buildTaskSettingsPatch(current, baseline)).toEqual({ sync_scope: baseline.scope });
   });
 
   it("counts changed setting groups and builds one combined patch", () => {

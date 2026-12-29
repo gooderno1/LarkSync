@@ -96,6 +96,7 @@ def _task_update_requires_restart(payload: SyncTaskUpdateRequest) -> bool:
             payload.md_sync_mode,
             payload.ignored_subpaths,
             payload.path_sync_rules,
+            payload.sync_scope,
             payload.delete_policy,
             payload.delete_grace_minutes,
         )
@@ -196,6 +197,7 @@ async def create_task(payload: SyncTaskCreateRequest) -> SyncTaskResponse:
             md_sync_mode=payload.md_sync_mode,
             ignored_subpaths=payload.ignored_subpaths,
             path_sync_rules=payload.path_sync_rules,
+            sync_scope=payload.sync_scope,
             delete_policy=payload.delete_policy.value if payload.delete_policy else None,
             delete_grace_minutes=payload.delete_grace_minutes,
             is_test=payload.is_test,
@@ -203,7 +205,7 @@ async def create_task(payload: SyncTaskCreateRequest) -> SyncTaskResponse:
         )
     except SyncTaskValidationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if item.enabled:
+    if item.enabled and await service.can_auto_start(item):
         runner.start_task(item)
     return SyncTaskResponse.from_item(item)
 
@@ -247,6 +249,7 @@ async def update_task(task_id: str, payload: SyncTaskUpdateRequest) -> SyncTaskR
             md_sync_mode=payload.md_sync_mode,
             ignored_subpaths=payload.ignored_subpaths,
             path_sync_rules=payload.path_sync_rules,
+            sync_scope=payload.sync_scope,
             delete_policy=payload.delete_policy.value if payload.delete_policy else None,
             delete_grace_minutes=payload.delete_grace_minutes,
             is_test=payload.is_test,
@@ -258,10 +261,11 @@ async def update_task(task_id: str, payload: SyncTaskUpdateRequest) -> SyncTaskR
         raise HTTPException(status_code=404, detail="Task not found")
     if payload.enabled is False:
         runner.cancel_task(task_id)
-    elif item.enabled and should_restart:
-        runner.restart_task(item, reason="任务配置已更新，正在应用新配置")
-    elif item.enabled:
-        runner.start_task(item)
+    elif item.enabled and await service.can_auto_start(item):
+        if should_restart:
+            runner.restart_task(item, reason="任务配置已更新，正在应用新配置")
+        else:
+            runner.start_task(item)
     return SyncTaskResponse.from_item(item)
 
 
@@ -309,6 +313,8 @@ async def run_task(task_id: str) -> SyncTaskStatusResponse:
     item = await service.get_task(task_id)
     if not item:
         raise HTTPException(status_code=404, detail="Task not found")
+    if item.sync_scope_error:
+        raise HTTPException(status_code=409, detail=item.sync_scope_error)
     config = ConfigManager.get().config
     _enforce_task_runtime(
         sync_mode=item.sync_mode,
@@ -358,28 +364,41 @@ async def get_task_entries(
 
 @router.post("/markdown/replace")
 async def replace_markdown(payload: MarkdownReplaceRequest) -> dict:
+    from contextlib import nullcontext
+    from src.services.sync_markdown_upload_service import restricted_references
+    from src.services.sync_path_mode import allows_resource_upload, resource_scope
+
     path = Path(payload.markdown_path).expanduser()
     if not path.exists() or not path.is_file():
         raise HTTPException(status_code=400, detail="Markdown 路径无效")
 
     base_path = payload.base_path
-    if not base_path and payload.task_id:
+    task = None
+    if payload.task_id:
         task = await service.get_task(payload.task_id)
-        if task:
-            base_path = task.base_path or task.local_path
+        if not task:
+            raise HTTPException(status_code=404, detail="当前账号下未找到任务")
+        if not allows_resource_upload(path, task):
+            raise HTTPException(status_code=403, detail="当前范围、同步方向或上传上限不允许此操作")
+        base_path = base_path or task.base_path or task.local_path
+    elif path.stat().st_size > ConfigManager.get().config.default_max_upload_mib * 1024**2:
+        raise HTTPException(status_code=403, detail="文件超过默认上传上限")
     if not base_path:
         base_path = path.parent.as_posix()
 
     markdown = path.read_text(encoding="utf-8")
+    if task and restricted_references(task, path, markdown):
+        raise HTTPException(status_code=403, detail="引用文件不符合上传规则，已保留原文档")
     docx_service = DocxService()
     try:
-        await docx_service.replace_document_content(
-            payload.document_id,
-            markdown,
-            user_id_type=payload.user_id_type,
-            base_path=base_path,
-            update_mode=payload.update_mode,
-        )
+        with resource_scope(task) if task else nullcontext():
+            await docx_service.replace_document_content(
+                payload.document_id,
+                markdown,
+                user_id_type=payload.user_id_type,
+                base_path=base_path,
+                update_mode=payload.update_mode,
+            )
     except DocxServiceError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     finally:

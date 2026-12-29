@@ -126,6 +126,47 @@ export type PathSyncRule = {
 export type SyncTaskEntry = { path: string; kind: "file" | "folder"; sync_mode: string };
 export type SyncTaskEntries = { path: string; items: SyncTaskEntry[]; total: number };
 
+export type ScopeEntry = Pick<PathSyncRule, "path" | "kind">;
+export type SyncScope = {
+  mode: "all" | "selected";
+  root: string;
+  included: ScopeEntry[];
+  max_upload_mib: number | null;
+  size_exempt: ScopeEntry[];
+};
+
+export type ScopePreviewInput = {
+  task_id?: string;
+  local_path: string;
+  sync_mode: string;
+  md_sync_mode: string;
+  ignored_subpaths?: string[];
+  path_sync_rules?: PathSyncRule[];
+  default_max_upload_mib?: number;
+};
+
+export type ScopePreview = {
+  max_upload_mib: number;
+  scanned_count: number;
+  eligible_count: number;
+  eligible_bytes: number;
+  excluded_count: number;
+  oversized_count: number;
+  oversized_bytes: number;
+  bound_count: number;
+  leaving_count: number;
+  reference_count: number;
+  unavailable_reference_count: number;
+  unreadable_count: number;
+  truncated: boolean;
+  items: {
+    path: string;
+    reason: "oversized" | "leaving" | "excluded" | "unavailable_reference" | "unreadable" | "bound" | "eligible";
+    size_bytes: number;
+    source_path?: string | null;
+  }[];
+};
+
 export type SyncTask = {
   id: string;
   account_id?: string;
@@ -139,6 +180,9 @@ export type SyncTask = {
   md_sync_mode?: MdSyncMode | null;
   ignored_subpaths?: string[] | null;
   path_sync_rules?: PathSyncRule[];
+  sync_scope?: SyncScope | null;
+  sync_scope_error?: string | null;
+  default_max_upload_mib?: number;
   delete_policy?: "off" | "safe" | "strict" | null;
   delete_grace_minutes?: number | null;
   is_test?: boolean;

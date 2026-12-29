@@ -10,12 +10,14 @@ LarkSync 连接一台 Windows 或 macOS 设备与飞书。新建 Markdown 默认
 
 [下载安装包](https://github.com/gooderno1/LarkSync/releases) · [快速开始](docs/QUICK_START.md) · [通过 AI 使用](docs/AI_GUIDE.md) · [反馈问题](https://github.com/gooderno1/LarkSync/issues)
 
-> **V1.3.2 正式版**（2026-12-29）在线文档引用已同步的普通文件时复用原件链接，保留各处 PDF 页码。「问题中心」分开显示飞书空间不足和单文件过大。升级保留任务与历史，已有重复附件不会自动清理。请先备份重要文件和应用数据。查看 [升级与容量处理](docs/USAGE.md#文件引用与空间不足) 和 [正式版下载](https://github.com/gooderno1/LarkSync/releases/tag/v1.3.2)。
+> **V1.4.0 正式版**（2026-12-29）可以只同步项目里的正式资料，预览超限文件、关联路径和引用风险。默认单文件上传上限为 256 MiB，旧任务也会继承。更新前请备份资料和应用数据。升级与收窄范围都不会清理飞书历史内容。查看 [同步范围与上传上限](docs/USAGE.md#同步范围与上传上限) 和 [正式版下载](https://github.com/gooderno1/LarkSync/releases/tag/v1.4.0)。
 
 ## 它能帮你做什么
 
 | 你的需求 | LarkSync 提供的能力 |
 | --- | --- |
+| 只同步正式资料 | 限定一个子目录，选中正式文件夹与必要原件。其他项目保留原方向。预览时显示超限文件、旧关联和有风险的本地引用 |
+| 控制大文件 | 默认单文件上传上限 256 MiB。支持任务单独设定，以及按文件、目录豁免大小检查。不会自动清理两端文件 |
 | 原样同步 Markdown | 开启上传后，新建 MD 按普通文件保存，保留编码、换行、表格和原链接。已有飞书云文档仍对应本地 MD |
 | 保护同步中的编辑 | 使用同一份上传快照，覆盖前保留旧版，附件或版本核对失败时停写，避免同名误删 |
 | 找回旧版 | 在「版本历史」比较飞书普通文件版本和本机保护副本，先另存核对。符合条件的双向普通文件可恢复到原对象 |
@@ -42,7 +44,7 @@ LarkSync 连接一台 Windows 或 macOS 设备与飞书。新建 Markdown 默认
 
 ## 开始使用
 
-1. 在 [V1.3.2 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.3.2) 选择 Windows `LarkSync-Setup-v1.3.2.exe`，或匹配 Apple Silicon（`arm64`）/ Intel（`x86_64`）的 macOS DMG；可使用同名 `.sha256` 校验下载文件。macOS 首次打开的系统放行步骤见 [快速开始](docs/QUICK_START.md)。
+1. 在 [V1.4.0 发布页](https://github.com/gooderno1/LarkSync/releases/tag/v1.4.0) 选择 Windows `LarkSync-Setup-v1.4.0.exe`，或匹配 Apple Silicon（`arm64`）/ Intel（`x86_64`）的 macOS DMG；可使用同名 `.sha256` 校验下载文件。macOS 首次打开的系统放行步骤见 [快速开始](docs/QUICK_START.md)。
 2. 启动应用，点击“开始扫码连接”。首次通常需要先扫码创建个人应用，再扫码授权账号；无需安装 `lark-cli`。组织限制自动注册时，使用手动添加应用入口。
 3. 选择飞书文件夹和本地目录，创建一个**仅下载**任务。第一次建议从少量文档开始。
 4. 确认运行成功，并在本地看到 Markdown 和资源文件，再交给 AI 阅读或配置更多任务。
@@ -62,7 +64,7 @@ LarkSync 连接一台 Windows 或 macOS 设备与飞书。新建 Markdown 默认
 - “把这个任务的 `参考资料` 子文件夹设为仅下载。”
 - “检查刚才同步失败的文件，告诉我需要处理什么。”
 
-**Codex**：安装 `integrations/skills/larksync` 到用户技能目录 `~/.agents/skills/larksync`，重新加载技能。**WorkBuddy**：将完整技能目录放入项目的 `.codebuddy/skills/larksync`，或在技能界面导入 [V1.3.2 通用技能包](https://github.com/gooderno1/LarkSync/releases/download/v1.3.2/LarkSync-Agent-Skill-1.3.2.zip)。客户端识别和调用步骤见 [AI 使用指南](docs/AI_GUIDE.md)。
+**Codex**：安装 `integrations/skills/larksync` 到用户技能目录 `~/.agents/skills/larksync`，重新加载技能。**WorkBuddy**：将完整技能目录放入项目的 `.codebuddy/skills/larksync`，或在技能界面导入 [V1.4.0 通用技能包](https://github.com/gooderno1/LarkSync/releases/download/v1.4.0/LarkSync-Agent-Skill-1.4.0.zip)。客户端识别和调用步骤见 [AI 使用指南](docs/AI_GUIDE.md)。
 
 应用负责保存凭据和执行同步；AI 使用附带的控制台 CLI 或技能中的纯 Python CLI。多账号必须明确选择账号；配置预览不写入；返回 `sync_complete: true` 才表示本次同步完成。
 

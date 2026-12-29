@@ -98,10 +98,37 @@ async def test_schema_v6_adds_ignored_at_without_changing_existing_problem_state
         ).scalar_one()
     await dispose_engines()
 
-    assert CURRENT_SCHEMA_VERSION == 17
+    assert CURRENT_SCHEMA_VERSION == 18
     assert "ignored_at" in columns
     assert (row.state, row.ignored_reason, row.ignored_at) == ("open", None, None)
     assert version == str(CURRENT_SCHEMA_VERSION)
+
+
+@pytest.mark.asyncio
+async def test_schema_v18_preserves_paused_task_and_backs_up_v17(tmp_path: Path) -> None:
+    path = tmp_path / "v17.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT, updated_at REAL NOT NULL);
+            INSERT INTO sync_meta VALUES ('schema_version', '17', 1);
+            CREATE TABLE sync_tasks (id TEXT PRIMARY KEY, enabled BOOLEAN, path_sync_rules TEXT);
+            INSERT INTO sync_tasks VALUES ('keep', 0, '[]');
+        """)
+    url = f"sqlite+aiosqlite:///{path.as_posix()}"
+    try:
+        for _ in range(2):
+            engine = await init_db(url)
+            async with engine.begin() as conn:
+                row = (await conn.execute(text(
+                    "SELECT enabled, path_sync_rules, sync_scope FROM sync_tasks WHERE id='keep'"
+                ))).one()
+                assert tuple(row) == (0, "[]", None)
+    finally:
+        await dispose_engines()
+    backup, = tmp_path.glob(f"v17.db.pre-v{CURRENT_SCHEMA_VERSION}-*.bak")
+    with sqlite3.connect(backup) as conn:
+        assert conn.execute("SELECT value FROM sync_meta WHERE key='schema_version'").fetchone() == ("17",)
+        assert conn.execute("SELECT enabled FROM sync_tasks").fetchone() == (0,)
 
 
 @pytest.mark.asyncio

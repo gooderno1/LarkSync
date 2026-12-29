@@ -432,10 +432,13 @@ export function TasksPage({ onOpenTaskDetail, showcase }: TasksPageProps) {
                           <td className="px-3.5 py-2">
                             <div className="space-y-1">
                               <p className={`text-xs font-semibold ${stateTextClass(stateKey)}`}>{runtimeView.running ? runtimeView.phaseLabel : displayStateLabel}</p>
-                              <span className="flex items-center gap-1.5 text-[11px] text-[#6b7f96]">
+                              {task.sync_scope_error ? (
+                                <button type="button" title={task.sync_scope_error} className="text-[11px] font-semibold text-[#be123c] underline"
+                                  onClick={() => setSettingsTaskId(task.id)}>范围待修复</button>
+                              ) : <span className="flex items-center gap-1.5 text-[11px] text-[#6b7f96]">
                                 <span className={`h-1.5 w-1.5 rounded-full ${healthDotClass(health.tone)}`} />
                                 {runtimeView.running ? runtimeView.waitLabel || "正在处理" : healthLabel}
-                              </span>
+                              </span>}
                             </div>
                           </td>
                           <td className="px-3.5 py-2">
@@ -461,7 +464,7 @@ export function TasksPage({ onOpenTaskDetail, showcase }: TasksPageProps) {
                                 aria-label={health.isRunning ? "同步中" : "立即同步"}
                                 className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[#bfd8ff] text-[#3370ff] hover:bg-[#eef5ff] disabled:opacity-50"
                                 onClick={() => handleRunTask(task)}
-                                disabled={health.isRunning}
+                                disabled={health.isRunning || Boolean(task.sync_scope_error)}
                                 type="button"
                                 title={health.isRunning ? "同步中" : "立即同步"}
                               >
@@ -470,6 +473,7 @@ export function TasksPage({ onOpenTaskDetail, showcase }: TasksPageProps) {
                               <Switch
                                 label={task.enabled ? "停用任务" : "启用任务"}
                                 checked={task.enabled}
+                                disabled={Boolean(task.sync_scope_error) && !task.enabled}
                                 onCheckedChange={() => handleToggleTask(task)}
                                 size="sm"
                               />

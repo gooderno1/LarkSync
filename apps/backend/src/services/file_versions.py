@@ -29,6 +29,7 @@ from src.services.file_workspace import (
     checked_path,
 )
 from src.services.markdown_identity import direction_allowed
+from src.services.sync_scope import exceeds_upload_limit
 from src.services.transfer_guard import (
     fingerprint,
     history_dir,
@@ -274,6 +275,8 @@ class FileVersions:
             digest, size, _ = await asyncio.to_thread(signature, selected)
             if digest != expected or not size:
                 raise WorkspaceError("版本为空或内容与预览不符，请先另存核对")
+            if exceeds_upload_limit(self.ws.task, bound.path, size=size):
+                raise WorkspaceError("所选版本超过上传上限，请另存副本或核对大小例外")
             parent = await self.ws.confirm_member(DriveService(client=self.client), bound)
             task_id = self.ws.task.id
             self.ws.protected_storage(bound)

@@ -17,6 +17,7 @@ from src.services.sync_runner_state import SyncFileEvent, SyncTaskStatus
 from src.services.review_flow import already_reviewed
 from src.services.sync_task_service import SyncTaskItem
 from src.services.sync_path_mode import path_supports_direction, task_for_path, resource_scope
+from src.services.sync_scope import exceeds_upload_limit, in_scope, upload_limit_mib
 
 ShouldIgnorePathFn = Callable[[SyncTaskItem, Path], bool]
 ShouldUploadMarkdownDocFn = Callable[[SyncTaskItem], bool]
@@ -27,6 +28,10 @@ GetLocalSignatureFn = Callable[[Path], tuple[str, int, float] | None]
 BuildCloudRevisionFn = Callable[[str, float, bool | None, bool | None], str | None]
 ListFilesAllFn = Callable[..., Awaitable[list]]
 RecordEventFn = Callable[[SyncTaskStatus, SyncFileEvent, SyncTaskItem | None], None]
+
+
+def upload_limit_message(task: SyncTaskItem) -> str:
+    return f"文件超过上传上限 {upload_limit_mib(task)} MiB 或无法确认大小，跳过上传，保留两端内容"
 
 
 class SyncPathUploadService:
@@ -57,6 +62,24 @@ class SyncPathUploadService:
         self._list_files_all = list_files_all
         self._record_event = record_event
 
+    def skip_restricted(
+        self, task: SyncTaskItem, status: SyncTaskStatus, path: Path, *, snapshot: Path | None = None,
+    ) -> bool:
+        """Evaluate the logical path, including the exact bytes about to be sent."""
+        if not in_scope(task, path):
+            message = "文件不在选定同步范围，跳过上传"
+        elif snapshot is not None and exceeds_upload_limit(task, path, size=snapshot.stat().st_size):
+            message = upload_limit_message(task)
+        elif path_supports_direction(task, path, "upload"):
+            return False
+        elif exceeds_upload_limit(task, path):
+            message = upload_limit_message(task)
+        else:
+            message = "对象同步方式为仅下载，跳过上传"
+        status.skipped_files += 1
+        self._record_event(status, SyncFileEvent(path=str(path), status="skipped", message=message), task)
+        return True
+
     async def upload_path(
         self,
         task: SyncTaskItem,
@@ -72,11 +95,7 @@ class SyncPathUploadService:
         key = str(path)
         if already_reviewed(path):
             return
-        if not path_supports_direction(task, path, "upload"):
-            status.skipped_files += 1
-            self._record_event(
-                status, SyncFileEvent(path=key, status="skipped", message="对象同步方式为仅下载，跳过上传"), None,
-            )
+        if self.skip_restricted(task, status, path):
             return
         original = task
         task = task_for_path(task, path)
@@ -243,6 +262,11 @@ class SyncPathUploadService:
                 raise RuntimeError("云端存在未确认的同名文件，请先核对同步关系")
             if await self._link_service.get_by_local_path(str(path)) is not None:
                 raise RuntimeError("创建前已建立映射，已阻止重复创建")
+        # Folder/identity checks may have taken multiple requests. Do not leave
+        # a pending-create intent for a write that policy has just disallowed.
+        if self.skip_restricted(task, status, path, snapshot=source_for(path)):
+            return
+        if not link:
             guard.begin(file_hash, rejected=legacy if refusal else None)
         with guard.request():
             result = await file_uploader.publish_snapshot(
